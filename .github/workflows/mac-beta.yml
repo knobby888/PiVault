@@ -11,10 +11,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: macos-15
-            arch: arm64
           - runner: macos-15-intel
             arch: x86_64
+          # Future Apple Silicon support: add macos-15 / arm64 here.
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 20
     steps:
@@ -23,37 +22,15 @@ jobs:
           persist-credentials: false
       - name: Build and test
         run: bash build-macos.sh
+      - name: Verify installer checksum
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist
+          shasum -a 256 -c *.dmg.sha256
       - uses: actions/upload-artifact@v4
         with:
           name: PiVault-Mac-beta-${{ matrix.arch }}
           path: dist/*
           if-no-files-found: error
-  release:
-    if: github.ref == 'refs/heads/mac-app-beta' && github.repository == 'knobby888/PiVault'
-    needs: build
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: PiVault-Mac-beta-*
-          path: dist
-          merge-multiple: true
-      - name: Verify both DMGs and publish prerelease
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          cd dist
-          test -f PiVault-2.0.0-beta.1-arm64.dmg
-          test -f PiVault-2.0.0-beta.1-x86_64.dmg
-          sha256sum -c PiVault-2.0.0-beta.1-arm64.dmg.sha256
-          sha256sum -c PiVault-2.0.0-beta.1-x86_64.dmg.sha256
-          if gh release view v2.0.0-beta.1 >/dev/null 2>&1; then
-            echo 'Beta release already exists; not overwriting it.'
-            exit 0
-          fi
-          gh release create v2.0.0-beta.1 *.dmg *.sha256 --target "$GITHUB_SHA" --prerelease --latest=false --title "Pi Vault 2.0 Beta 1 — macOS" --notes "Native Mac app with bundled Python, drag-to-Applications installer, background backup service, and the unchanged v1.2.1 SD restoration engine. Choose arm64 for Apple Silicon or x86_64 for Intel. Ad-hoc signed, not notarized. Finish existing jobs and stop v1.2.1 before opening the beta. Keep v1.2.1 as the tested fallback; validate backup and restore with a spare SD card. See MAC_APP.md on the mac-app-beta branch for installation and rollback."
+      # No automatic public release: download the artifact from this run.
