@@ -1,0 +1,38 @@
+PI VAULT 1.2.1 — UPDATE YOUR EXISTING MAC INSTALLATION
+
+Your Pi registrations, schedule, backup files and SSH keys are stored outside
+the application folder. No changes on any Raspberry Pi are required.
+
+1. Finish all active backups. If you installed the background service, run
+   "Remove Background Service.command" from your existing PiVault folder first.
+   Otherwise stop the existing Pi Vault Terminal process with Control-C.
+2. Extract the new ZIP into a separate folder (do not overwrite your old
+   application yet). Optionally duplicate the old PiVault folder for rollback.
+3. Open the extracted PiVault folder and copy ALL its files into your existing
+   PiVault installation folder. Choose Replace when Finder asks. This includes
+   the new restore.py and test_restore.py files. Do NOT delete ~/PiBackups or
+   ~/Library/Application Support/Pi Vault.
+4. Open "Start Pi Vault.command" as usual. Refresh the dashboard in your browser.
+   The footer should say Pi Vault v1.2.1 and the sidebar should show Restore.
+5. If you previously used the background service, stop the foreground instance
+   after checking it works, then run "Install Background Service.command" again.
+
+If macOS blocks a .command file, open Terminal, type bash followed by a space,
+drag the desired command file from Finder into the Terminal, and press Return.
+
+RESTORE: Insert a disposable spare SD card using a USB card reader, select
+Restore in the dashboard, choose a backup, scan for cards, select the correct
+card, type the exact erase confirmation and click Start restore. A Terminal window opens automatically. Enter your Mac administrator password
+when prompted, then minimize it; no copying or pasting is required. Keep Pi Vault
+and the restore Terminal running until the dashboard
+reports Complete. The destination card will be erased; never use your original
+Pi card for a test.
+
+The restore path is tested with synthetic transfers and mock device data, not
+on real macOS hardware. Some readers are refused intentionally by the safety
+checks. Test with a spare card. The manual Raspberry Pi Imager method remains
+available in Setup & recovery and README.md.
+
+ROLLBACK: Stop all jobs and the server, copy your saved original app files back
+into the original folder, then start the old app. No settings migration is
+required. Do not perform a rollback while a restore is in progress.

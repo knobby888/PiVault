@@ -1,0 +1,200 @@
+"""Synthetic tests: never access or write a real disk."""
+import gzip
+import hashlib
+import json
+import os
+from pathlib import Path
+import tempfile
+import time
+import unittest
+from unittest import mock
+import app
+import restore
+import test_app
+
+INFO={"DeviceIdentifier":"disk5","WholeDisk":True,"Internal":False,
+      "RemovableMedia":True,"WritableMedia":True,"Writable":True,
+      "ParentWholeDisk":"disk5","VirtualOrPhysical":"Physical",
+      "TotalSize":64*1024*1024,"DeviceBlockSize":512,"MediaName":"SD Card"}
+REG={"BSD Name":"disk5","IORegistryEntryID":123456,"Size":INFO["TotalSize"],
+     "Whole":True,"Removable":True,"Writable":True}
+CARD=restore.eligible(INFO,REG,"disk5",set())
+DATA=b"abcdefgh"*1024
+DIGEST=hashlib.sha256(DATA).hexdigest()
+
+class GuardTests(unittest.TestCase):
+    def test_valid(self):
+        self.assertEqual(CARD["id"],"disk5")
+    def test_internal_sd_reader(self):
+        info={**INFO,"DeviceIdentifier":"disk2","ParentWholeDisk":"disk2",
+              "Internal":True,"MediaName":"SD Card Reader","BusProtocol":"USB",
+              "TotalSize":30945574912}
+        reg={**REG,"BSD Name":"disk2","Size":30945574912}
+        result=restore.eligible(info,reg,"disk2",set())
+        self.assertEqual(result["size"],30945574912)
+        # The observed disk2 is never hard-coded in production.
+        self.assertIsNone(restore.eligible(info,reg,"disk2",{"disk2"}))
+        for field,value in [("RemovableMedia",False),("WritableMedia",False),
+                           ("BusProtocol","SATA"),("MediaName","APPLE SSD"),
+                           ("VirtualOrPhysical","Virtual"),("Internal",None)]:
+            self.assertIsNone(restore.eligible({**info,field:value},reg,"disk2",set()),field)
+        for field,value in [("Removable",False),("Writable",False),("IORegistryEntryID",None)]:
+            self.assertIsNone(restore.eligible(info,{**reg,field:value},"disk2",set()),field)
+
+    def test_scan_includes_internal_reader_not_internal_ssd(self):
+        sd={**INFO,"DeviceIdentifier":"disk2","ParentWholeDisk":"disk2",
+            "Internal":True,"MediaName":"SD Card Reader","BusProtocol":"USB",
+            "TotalSize":30945574912}
+        sreg={**REG,"BSD Name":"disk2","Size":sd["TotalSize"]}
+        def diskutil(*args):
+            if args==("list","-plist","physical"):
+                return {"WholeDisks":["disk0","disk2","disk3","disk5"]}
+            if args==("info","-plist","disk2"): return sd
+            if args==("info","-plist","disk3"):
+                return {**INFO,"DeviceIdentifier":"disk3","ParentWholeDisk":"disk3",
+                        "Internal":True,"MediaName":"APPLE SSD","BusProtocol":"SATA"}
+            if args==("info","-plist","disk5"): return INFO
+            raise AssertionError(args)
+        with mock.patch.object(restore.sys,"platform","darwin"),mock.patch.object(restore,"diskutil",side_effect=diskutil),mock.patch.object(restore,"protected_paths",return_value={"disk0"}),mock.patch.object(restore,"media_registry",return_value={"disk2":sreg,"disk3":{**REG,"BSD Name":"disk3"},"disk5":REG}):
+            self.assertEqual([d["id"] for d in restore.scan([])],["disk2","disk5"])
+
+    def test_internal_and_unknown(self):
+        for field,value in [("Internal",True),("Internal",None),("WholeDisk",False),
+             ("RemovableMedia",False),("Writable",False),("WritableMedia",False),
+             ("VirtualOrPhysical","Virtual"),("ParentWholeDisk","disk4")]:
+            self.assertIsNone(restore.eligible({**INFO,field:value},REG,"disk5",set()),field)
+    def test_protected_and_invalid_id(self):
+        for name in ["disk0","disk5s1","/dev/disk5","disk5;rm","disk5"]:
+            self.assertIsNone(restore.eligible(INFO,REG,name,{"disk5"}))
+    def test_registry_identity_required(self):
+        for field,value in [("IORegistryEntryID",None),("BSD Name","disk4"),("Whole",False),
+                            ("Removable",False),("Writable",False),("Size",123)]:
+            self.assertIsNone(restore.eligible(INFO,{**REG,field:value},"disk5",set()))
+    def test_capacity_and_alignment(self):
+        restore.validate_size(CARD,512)
+        for size in [0,-1,513, CARD["size"]+512,True]:
+            with self.assertRaises(ValueError):restore.validate_size(CARD,size)
+    def test_card_reinserted(self):
+        with mock.patch.object(restore,"scan",return_value=[{**CARD,"registry":"123457"}]):
+            with self.assertRaises(ValueError):restore.matching_disk(CARD,[],512)
+    def test_apfs_physical_store(self):
+        with mock.patch.object(restore,"diskutil",return_value={"Containers":[{"PhysicalStores":[{"DeviceIdentifier":"disk5s2"}]}]}):
+            self.assertEqual(restore.apfs_disks(),{"disk5"})
+    def test_apfs_unknown_fails_closed(self):
+        with mock.patch.object(restore,"diskutil",return_value={"Containers":[{}]}):
+            with self.assertRaises(ValueError):restore.apfs_disks()
+    def test_non_mac_refuses(self):
+        with mock.patch.object(restore.sys,"platform","linux"):
+            with self.assertRaises(ValueError):restore.scan([])
+
+class ImageTests(unittest.TestCase):
+    def test_stream_and_readback(self):
+        with tempfile.TemporaryFile() as source,tempfile.TemporaryFile() as target:
+            source.write(gzip.compress(DATA));source.seek(0)
+            events=[]
+            restore.image_pass(source,len(DATA),DIGEST,events.append,"Checking backup")
+            restore.image_pass(source,len(DATA),DIGEST,events.append,"Writing card",target.fileno())
+            restore.readback(target.fileno(),len(DATA),DIGEST,events.append)
+            self.assertEqual(events[-1]["done"],len(DATA))
+            self.assertEqual(events[-1]["stage"],"Verifying card")
+    def test_corrupt_source(self):
+        with tempfile.TemporaryFile() as source:
+            source.write(gzip.compress(DATA));source.seek(0)
+            with self.assertRaises(ValueError):
+                restore.image_pass(source,len(DATA),"0"*64,lambda x:None,"Checking backup")
+    def test_bad_readback(self):
+        with tempfile.TemporaryFile() as target:
+            target.write(b"x"*len(DATA));target.flush()
+            with self.assertRaises(ValueError):
+                restore.readback(target.fileno(),len(DATA),DIGEST,lambda x:None)
+    def test_short_readback(self):
+        with tempfile.TemporaryFile() as target:
+            with self.assertRaises(IOError):
+                restore.readback(target.fileno(),len(DATA),DIGEST,lambda x:None)
+    def test_worker_rejects_without_root(self):
+        with mock.patch.object(restore.sys,"platform","darwin"),mock.patch.object(restore.os,"geteuid",return_value=501):
+            with self.assertRaises(ValueError):restore.worker({},lambda x:None)
+    def test_precheck_failure_prevents_unmount(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/"backup.img.gz";path.write_bytes(gzip.compress(DATA))
+            req={"job":"1"*32,"sha256":"0"*64,"bytes":len(DATA),"disk":CARD,"image":str(path),
+                 "state":tmp,"expiry":time.time()+100,"compressed":path.stat().st_size}
+            with mock.patch.object(restore.sys,"platform","darwin"),mock.patch.object(restore.os,"geteuid",return_value=0),mock.patch.object(restore,"matching_disk",return_value=CARD),mock.patch.object(restore,"run") as run:
+                with self.assertRaises(ValueError):restore.worker(req,lambda x:None)
+                run.assert_not_called()
+
+class Integration(unittest.TestCase):
+    def setUp(self):
+        self.tmp=tempfile.TemporaryDirectory()
+        base=Path(self.tmp.name)
+        self.m=app.Manager(base/"state",base/"backup",start=False)
+        self.d=self.m.upsert({"name":"Pi","host":"192.168.0.50","user":"pi","port":22,"keep":7,"time":"02:00","enabled":False})
+        folder=self.m.folder(self.d);folder.mkdir()
+        self.file="20260101T123456123456Z-12345678.img.gz"
+        path=folder/self.file;path.write_bytes(gzip.compress(DATA))
+        path.with_name(path.name+".json").write_text(json.dumps({"file":self.file,"device_id":self.d["id"],"verified":True,
+            "raw_bytes":len(DATA),"compressed_bytes":path.stat().st_size,"sha256_uncompressed":DIGEST}))
+        self.body={"device":self.d["id"],"file":self.file,"disk":CARD["id"],"registry":CARD["registry"],"confirm":"ERASE disk5"}
+        self.launch=mock.patch.object(restore,"launch_terminal")
+        self.launch_mock=self.launch.start()
+    def tearDown(self):
+        self.launch.stop();self.tmp.cleanup()
+    def test_prepare_cancel_and_backup_gate(self):
+        with mock.patch.object(self.m.restore,"disks",return_value=[CARD]):
+            result=self.m.restore.prepare(self.body)
+            self.assertEqual(result["stage"],"Awaiting authorization")
+            self.assertNotIn("command",result)
+            self.launch_mock.assert_called_once_with(self.m.restore.request,result["job"])
+            with self.assertRaises(ValueError):self.m.enqueue(self.d["id"],"backup")
+            with self.assertRaises(ValueError):self.m.restore.prepare(self.body)
+            self.m.restore.cancel()
+            self.assertEqual(self.m.restore.status()["stage"],"Cancelled")
+            self.m.enqueue(self.d["id"],"backup")
+    def test_wrong_confirmation(self):
+        with mock.patch.object(self.m.restore,"disks",return_value=[CARD]):
+            with self.assertRaises(ValueError):self.m.restore.prepare({**self.body,"confirm":"yes"})
+    def test_busy_backup_blocks_restore(self):
+        self.m.enqueue(self.d["id"],"backup")
+        with mock.patch.object(self.m.restore,"disks",return_value=[CARD]):
+            with self.assertRaises(ValueError):self.m.restore.prepare(self.body)
+    def test_changed_identity_blocks_restore(self):
+        with mock.patch.object(self.m.restore,"disks",return_value=[{**CARD,"registry":"other"}]):
+            with self.assertRaises(ValueError):self.m.restore.prepare(self.body)
+    def test_expired_request(self):
+        with mock.patch.object(self.m.restore,"disks",return_value=[CARD]):
+            self.m.restore.prepare(self.body)
+            req=json.loads(self.m.restore.request.read_text());req["expiry"]=time.time()-1
+            restore.atomic(self.m.restore.request,req)
+            self.assertEqual(self.m.restore.status()["stage"],"Expired")
+    def test_launch_failure_reported(self):
+        self.launch_mock.side_effect=RuntimeError("Terminal could not open")
+        with mock.patch.object(self.m.restore,"disks",return_value=[CARD]):
+            result=self.m.restore.prepare(self.body)
+            self.assertEqual(result["stage"],"Failed")
+            self.assertIn("Terminal could not open",result["message"])
+    def test_wrong_confirmation_does_not_launch(self):
+        with mock.patch.object(self.m.restore,"disks",return_value=[CARD]):
+            with self.assertRaises(ValueError):self.m.restore.prepare({**self.body,"confirm":"yes"})
+            self.launch_mock.assert_not_called()
+
+class TerminalLauncherTests(unittest.TestCase):
+    def test_open_private_launcher(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            request=Path(tmp)/"restore-request.json"
+            job="a"*32
+            with mock.patch.object(restore.sys,"platform","darwin"),mock.patch.object(restore.os,"geteuid",return_value=501),mock.patch.object(restore.subprocess,"run") as run:
+                restore.launch_terminal(request,job)
+                p=restore.launcher_path(request.parent,job)
+                self.assertEqual(p.stat().st_mode&0o777,0o700)
+                self.assertIn("--authorize",p.read_text())
+                self.assertIn(job,p.read_text())
+                self.assertEqual(run.call_args.args[0],["/usr/bin/open","-a","Terminal",str(p)])
+    def test_launcher_removed_when_open_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            request=Path(tmp)/"restore-request.json"
+            job="b"*32
+            with mock.patch.object(restore.sys,"platform","darwin"),mock.patch.object(restore.os,"geteuid",return_value=501),mock.patch.object(restore.subprocess,"run",side_effect=RuntimeError("open failed")):
+                with self.assertRaises(RuntimeError):restore.launch_terminal(request,job)
+                self.assertFalse(restore.launcher_path(request.parent,job).exists())
+
+if __name__=="__main__":unittest.main()

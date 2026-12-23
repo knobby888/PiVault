@@ -1,0 +1,611 @@
+#!/usr/bin/env python3
+"""Pi Vault: private, local Raspberry Pi image backup manager."""
+import argparse
+import contextlib
+import datetime as dt
+import fcntl
+import gzip
+import hashlib
+import http.server
+import json
+import os
+from pathlib import Path
+import plistlib
+import queue
+import re
+import secrets
+import selectors
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import uuid
+import webbrowser
+from restore import Restore
+
+BASE = Path(__file__).resolve().parent
+STATE_DIR = Path(os.environ.get("PIVAULT_STATE_DIR", "~/Library/Application Support/Pi Vault")).expanduser().resolve()
+BACKUP_DIR = Path(os.environ.get("PIVAULT_BACKUP_DIR", "~/PiBackups")).expanduser().resolve()
+KEY = Path.home() / ".ssh/pi-vault_ed25519"
+PORT = 8765
+GIB = 1024**3
+BUFFER = 1024**2
+MIN_FREE = GIB
+ID_RE = re.compile(r"^[0-9a-f]{32}$")
+STAMP_RE = re.compile(r"^\d{8}T\d{12}Z-[0-9a-f]{8}\.img\.gz$")
+HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.-]{0,252}$")
+USER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]{0,62}$")
+TIME_RE = re.compile(r"^(?:[01]\d|2[0-3]):[0-5]\d$")
+ACTIVE = {"Queued", "Connecting", "Imaging", "Verifying", "Checking", "Finishing"}
+class Cancelled(Exception):
+    pass
+
+def now():
+    return dt.datetime.now().astimezone().isoformat(timespec="seconds")
+
+def atomic_json(path, data):
+    tmp = path.with_name(path.name + "." + uuid.uuid4().hex + ".tmp")
+    try:
+        with tmp.open("x", encoding="utf-8") as f:
+            json.dump(data, f, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+def ssh_cmd(device, action):
+    if action not in {"info", "image"}:
+        raise ValueError("Invalid SSH operation")
+    return ["/usr/bin/ssh", "-T", "-F", "/dev/null", "-i", str(KEY),
+            "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes",
+            "-o", "StrictHostKeyChecking=yes", "-o", "ConnectTimeout=12",
+            "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3",
+            "-p", str(device["port"]), "-l", device["user"], device["host"], action]
+
+def error_text(value):
+    return value.decode("utf-8", "replace").strip()[-1600:]
+
+def remote_info(device):
+    result = subprocess.run(ssh_cmd(device, "info"), stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, timeout=35)
+    if result.returncode:
+        raise RuntimeError(error_text(result.stderr) or "SSH connection failed. Run the Connect script first.")
+    try:
+        hostname, disk, size = result.stdout.decode().strip().split("\t")
+        size = int(size)
+        if not disk.startswith("/dev/") or size <= 0 or not hostname:
+            raise ValueError()
+    except (ValueError, UnicodeError):
+        raise RuntimeError("Unexpected Pi response. Run the Connect script again.")
+    return {"hostname": hostname, "disk": disk, "bytes": size}
+
+def read_image(device, target, total, update, stop, reserve_dir):
+    """SSH stdout is raw bytes; do not allocate a tty. Verify exit status and byte count."""
+    start = time.monotonic()
+    count = 0
+    digest = hashlib.sha256()
+    stderr = bytearray()
+    proc = subprocess.Popen(ssh_cmd(device, "image"), stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, stdin=subprocess.DEVNULL)
+    try:
+        with selectors.DefaultSelector() as sel, target.open("xb") as file:
+            sel.register(proc.stdout, selectors.EVENT_READ, "data")
+            sel.register(proc.stderr, selectors.EVENT_READ, "err")
+            last_read = time.monotonic()
+            last_update = last_read
+            last_space = 0
+            with gzip.GzipFile(fileobj=file, mode="wb", compresslevel=1, mtime=0, filename="") as gz:
+                while sel.get_map():
+                    if stop.is_set():
+                        raise Cancelled("Backup cancelled")
+                    events = sel.select(1)
+                    if time.monotonic() - last_read > 120:
+                        raise RuntimeError("No image data received for 120 seconds")
+                    for key, _ in events:
+                        chunk = os.read(key.fileobj.fileno(), BUFFER)
+                        if not chunk:
+                            sel.unregister(key.fileobj)
+                        elif key.data == "err":
+                            stderr.extend(chunk)
+                            if len(stderr) > 8192:
+                                del stderr[:-8192]
+                        else:
+                            count += len(chunk)
+                            if count > total:
+                                raise RuntimeError("Pi sent more data than the detected disk size")
+                            digest.update(chunk)
+                            gz.write(chunk)
+                            last_read = time.monotonic()
+                            if count - last_space >= 64 * BUFFER:
+                                if shutil.disk_usage(reserve_dir).free < MIN_FREE:
+                                    raise RuntimeError("Mac backup disk has less than 1 GiB free; stopping safely")
+                                last_space = count
+                            if last_read - last_update >= 0.5:
+                                update("Imaging", count, total, count / max(last_read - start, .01))
+                                last_update = last_read
+            file.flush()
+            os.fsync(file.fileno())
+        code = proc.wait(timeout=15)
+        if code != 0:
+            raise RuntimeError(error_text(stderr) or f"SSH imaging exited with status {code}")
+        if count != total:
+            raise RuntimeError(f"Incomplete image: received {count:,} of {total:,} bytes")
+        update("Imaging", count, total, count / max(time.monotonic() - start, .01))
+        return digest.hexdigest()
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+        proc.stdout.close()
+        proc.stderr.close()
+
+def verify_image(path, total, expected, update, stop):
+    start = time.monotonic()
+    last = start
+    digest = hashlib.sha256()
+    count = 0
+    with gzip.open(path, "rb") as file:
+        while True:
+            if stop.is_set():
+                raise Cancelled("Verification cancelled")
+            chunk = file.read(BUFFER)
+            if not chunk:
+                break
+            digest.update(chunk)
+            count += len(chunk)
+            if count > total:
+                raise RuntimeError("Image exceeds expected size")
+            t = time.monotonic()
+            if t - last > .5:
+                update("Verifying", count, total, count / max(t-start, .01))
+                last = t
+    if count != total or digest.hexdigest() != expected:
+        raise RuntimeError("Image verification failed: size or SHA-256 mismatch")
+    update("Verifying", total, total, total / max(time.monotonic()-start, .01))
+
+def validate_device(raw, old=None):
+    name = str(raw.get("name", "")).strip()
+    host = str(raw.get("host", "")).strip()
+    user = str(raw.get("user", "")).strip()
+    if not name or len(name) > 80 or any(ord(c) < 32 for c in name):
+        raise ValueError("Enter a device name (1–80 characters).")
+    if not HOST_RE.fullmatch(host) or not USER_RE.fullmatch(user):
+        raise ValueError("Enter an IPv4 address or hostname and a valid SSH username.")
+    try:
+        port = int(raw.get("port", 22))
+        keep = int(raw.get("keep", 7))
+    except (ValueError, TypeError):
+        raise ValueError("Invalid port or retention.")
+    if not 1 <= port <= 65535 or not 1 <= keep <= 90:
+        raise ValueError("Port must be 1–65535 and retention 1–90.")
+    schedule = str(raw.get("time", "02:00"))
+    if not TIME_RE.fullmatch(schedule):
+        raise ValueError("Enter a valid daily backup time.")
+    d = dict(old or {})
+    d.update(name=name, host=host, user=user, port=port, keep=keep,
+             time=schedule, enabled=raw.get("enabled") is True)
+    d.setdefault("id", uuid.uuid4().hex)
+    d.setdefault("created", now())
+    if old and any(d[k] != old[k] for k in ("host", "user", "port")):
+        d.pop("info", None)
+        d.pop("last_result", None)
+    return d
+
+class Manager:
+    def __init__(self, state_dir=STATE_DIR, backup_dir=BACKUP_DIR, start=True):
+        self.state_dir = Path(state_dir)
+        self.backup_dir = Path(backup_dir)
+        self.state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if sys.platform == "darwin" and self.backup_dir.parts[:2] == ("/", "Volumes"):
+            parts = self.backup_dir.parts
+            if len(parts) < 4 or not Path(*parts[:3]).is_mount():
+                raise RuntimeError("External backup volume is not mounted; reconnect it first.")
+        self.backup_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self.config_path = self.state_dir / "devices.json"
+        self.events_path = self.state_dir / "activity.json"
+        self.events = json.loads(self.events_path.read_text()) if self.events_path.exists() else []
+        self.lock = threading.RLock()
+        self.devices = json.loads(self.config_path.read_text()) if self.config_path.exists() else []
+        if not isinstance(self.devices, list) or any(not ID_RE.fullmatch(d.get("id","")) for d in self.devices):
+            raise ValueError("Invalid configuration. Review devices.json.")
+        self.jobs = {}
+        self.q = queue.Queue()
+        self.restore = Restore(self)
+        if start:
+            threading.Thread(target=self.worker, daemon=True).start()
+            threading.Thread(target=self.scheduler, daemon=True).start()
+
+    def save(self):
+        atomic_json(self.config_path, self.devices)
+
+    def log(self, device, stage, message):
+        with self.lock:
+            event = {"at":now(),"device":device["name"],"stage":stage,"message":str(message)[:2000]}
+            self.events = ([event]+self.events)[:300]
+            try:
+                atomic_json(self.events_path,self.events)
+            except OSError as exc:
+                print("Activity log write failed:", exc, file=sys.stderr,flush=True)
+
+    def notify_failure(self, device, message):
+        if sys.platform == "darwin":
+            # No shell interpolation; notification availability depends on macOS settings.
+            script = 'on run argv\n display notification (item 2 of argv) with title "Pi Vault backup failed" subtitle (item 1 of argv)\nend run'
+            try:
+                subprocess.Popen(["/usr/bin/osascript","-e",script,device["name"],str(message)[:200]],
+                                 stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+            except OSError:
+                pass
+
+    def get(self, identity):
+        for d in self.devices:
+            if d["id"] == identity:
+                return d
+        raise ValueError("Device not found.")
+
+    def check_storage(self):
+        if sys.platform == "darwin" and self.backup_dir.parts[:2] == ("/", "Volumes"):
+            if not Path(*self.backup_dir.parts[:3]).is_mount():
+                raise RuntimeError("External backup volume disconnected.")
+        if not self.backup_dir.is_dir():
+            raise RuntimeError("Backup folder unavailable.")
+
+    def folder(self, device):
+        if not ID_RE.fullmatch(device["id"]):
+            raise ValueError("Invalid device ID")
+        return self.backup_dir / device["id"]
+
+    def backups(self, device):
+        folder = self.folder(device)
+        found = []
+        if not folder.exists():
+            return found
+        for p in folder.glob("*.img.gz.json"):
+            try:
+                if p.is_symlink():
+                    continue
+                meta = json.loads(p.read_text())
+                name = p.name[:-5]
+                image = folder / name
+                if (STAMP_RE.fullmatch(name) and meta["device_id"] == device["id"]
+                    and meta["file"] == name and meta["verified"] is True
+                    and image.is_file() and not image.is_symlink()
+                    and image.stat().st_size == meta["compressed_bytes"]):
+                    found.append(meta)
+            except (OSError, ValueError, KeyError, TypeError):
+                continue
+        return sorted(found, key=lambda m: m["file"], reverse=True)
+
+    def snapshot(self):
+        with self.lock:
+            devices = []
+            for d in self.devices:
+                backups = self.backups(d)
+                j = self.jobs.get(d["id"])
+                devices.append({**d, "backups": backups, "folder": str(self.folder(d)),
+                                "job": {k:v for k,v in j.items() if k != "stop"} if j else None})
+            try:
+                self.check_storage()
+                disk = shutil.disk_usage(self.backup_dir)
+                total, free = disk.total, disk.free
+            except (OSError, RuntimeError):
+                total = free = 0
+            return {"devices": devices, "events":self.events[:50], "restore":self.restore.status(), "storage": {"path": str(self.backup_dir),
+                    "total": total, "free": free,
+                    "backup_bytes": sum(b["compressed_bytes"] for d in devices for b in d["backups"])}}
+
+    def upsert(self, raw):
+        with self.lock:
+            identity = raw.get("id")
+            old = self.get(identity) if identity else None
+            if old and self.is_active(identity):
+                raise ValueError("Cancel or wait for the active job before editing.")
+            d = validate_device(raw, old)
+            if old and self.backups(old) and any(d[k] != old[k] for k in ("host","user","port")):
+                raise ValueError("Connection details cannot change once images exist. Add a new Pi to preserve separate backup histories.")
+            if any(x["id"] != d["id"] and (x["host"],x["user"],x["port"]) == (d["host"],d["user"],d["port"]) for x in self.devices):
+                raise ValueError("This SSH connection is already registered.")
+            if old:
+                self.devices[self.devices.index(old)] = d
+            else:
+                self.devices.append(d)
+            self.save()
+            return d
+
+    def is_active(self, identity):
+        return self.jobs.get(identity, {}).get("stage") in ACTIVE
+
+    def enqueue(self, identity, kind):
+        with self.lock:
+            self.get(identity)
+            if self.restore.busy():
+                raise ValueError("Finish or cancel the restore before starting another job.")
+            if self.is_active(identity):
+                raise ValueError("This Pi already has a job queued or running.")
+            self.jobs[identity] = {"stage":"Queued", "kind":kind, "done":0, "total":0,
+                                   "speed":0, "message":"Waiting for the backup queue", "stop":threading.Event()}
+            self.q.put(identity)
+            self.log(self.get(identity),"Queued",kind.capitalize()+" queued")
+
+    def action(self, identity, kind):
+        with self.lock:
+            d = self.get(identity)
+            if kind == "cancel":
+                if self.is_active(identity):
+                    self.jobs[identity]["stop"].set()
+                    self.jobs[identity]["message"] = "Cancellation requested"
+                return
+            if kind == "remove":
+                if self.is_active(identity):
+                    raise ValueError("Cancel or wait for the active job first.")
+                self.devices.remove(d)
+                self.jobs.pop(identity,None)
+                self.save()
+                return
+            if kind not in ("backup", "test"):
+                raise ValueError("Unknown action")
+            self.enqueue(identity,kind)
+            if kind == "backup" and d["enabled"]:
+                current = dt.datetime.now().astimezone()
+                if current.strftime("%H:%M") >= d["time"]:
+                    d["scheduled_date"] = current.date().isoformat()
+                    self.save()
+
+    def update(self, identity, stage, done=0, total=0, speed=0, message=""):
+        with self.lock:
+            self.jobs[identity].update(stage=stage, done=done, total=total, speed=speed, message=message)
+
+    def prune(self, device):
+        warnings = []
+        for meta in self.backups(device)[device["keep"]:]:
+            path = self.folder(device) / meta["file"]
+            try:
+                path.unlink()
+                path.with_name(path.name+".json").unlink()
+            except OSError as exc:
+                warnings.append(str(exc))
+        return warnings
+
+    def worker(self):
+        while True:
+            identity = self.q.get()
+            try:
+                self.run_job(identity)
+            except Exception as exc:
+                print("Job bookkeeping failed:", exc, file=sys.stderr, flush=True)
+                with self.lock:
+                    if identity in self.jobs:
+                        self.update(identity, "Failed", message=str(exc))
+            finally:
+                self.q.task_done()
+
+    def run_job(self, identity):
+        with self.lock:
+            device = dict(self.get(identity))
+            job = self.jobs[identity]
+            kind, stop = job["kind"], job["stop"]
+        tmp = None
+        caf = None
+        update = lambda stage, done=0, total=0, speed=0: self.update(identity, stage, done,total,speed)
+        try:
+            if stop.is_set():
+                raise Cancelled("Job cancelled")
+            self.update(identity,"Connecting",message="Checking SSH access and disk size")
+            info = remote_info(device)
+            if stop.is_set():
+                raise Cancelled("Job cancelled")
+            with self.lock:
+                self.get(identity)["info"] = info
+                self.save()
+            if kind == "test":
+                self.log(device,"Complete",f"Connection test passed · {info['disk']}")
+                self.update(identity, "Complete",message=f"Connected · {info['disk']} · {info['bytes']:,} bytes")
+                return
+            self.check_storage()
+            if shutil.disk_usage(self.backup_dir).free < MIN_FREE * 2:
+                raise RuntimeError("Not enough free space to start (at least 2 GiB required)")
+            folder = self.folder(device)
+            folder.mkdir(mode=0o700,exist_ok=True)
+            stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")+"-"+uuid.uuid4().hex[:8]
+            path = folder / (stamp+".img.gz")
+            tmp = path.with_name(path.name+".partial")
+            if sys.platform == "darwin":
+                caf = subprocess.Popen(["/usr/bin/caffeinate","-i","-m","-w",str(os.getpid())],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+            update("Imaging",0,info["bytes"])
+            digest = read_image(device,tmp,info["bytes"],update,stop,folder)
+            update("Verifying",0,info["bytes"])
+            verify_image(tmp, info["bytes"],digest,update,stop)
+            if stop.is_set():
+                raise Cancelled("Backup cancelled")
+            self.update(identity,"Finishing",info["bytes"],info["bytes"],message="Saving verified image and applying retention")
+            meta = {"file":path.name, "device_id":identity, "device_name":device["name"], "created":now(),
+                    "disk":info["disk"], "raw_bytes":info["bytes"], "compressed_bytes":tmp.stat().st_size,
+                    "sha256_uncompressed":digest, "verified":True, "method":"non-atomic live disk image"}
+            # A crash between these writes leaves an unlisted image, never an assumed success.
+            os.replace(tmp,path)
+            atomic_json(path.with_name(path.name+".json"),meta)
+            warnings = self.prune(device)
+            msg = "Image saved and SHA-256 verified."
+            if warnings:
+                msg += " Retention warning: "+"; ".join(warnings)
+            with self.lock:
+                self.get(identity)["last_result"] = {"stage":"Complete","at":now(),"message":msg}
+                self.save()
+                self.update(identity,"Complete",info["bytes"],info["bytes"],message=msg)
+                self.log(device,"Complete",msg)
+        except Exception as e:
+            stage = "Cancelled" if isinstance(e, Cancelled) else "Failed"
+            with self.lock:
+                if kind == "backup":
+                    self.get(identity)["last_result"] = {"stage":stage,"at":now(),"message":str(e)}
+                    self.save()
+                self.update(identity,stage,message=str(e))
+                self.log(device,stage,str(e))
+            if kind == "backup" and stage == "Failed":
+                self.notify_failure(device,str(e))
+        finally:
+            if tmp:
+                tmp.unlink(missing_ok=True)
+            if caf:
+                caf.terminate()
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    caf.wait(timeout=5)
+
+    def scheduler_tick(self, current=None):
+        current = current or dt.datetime.now().astimezone()
+        today = current.date().isoformat()
+        with self.lock:
+            if self.restore.busy():
+                return
+            for d in self.devices:
+                if not d["enabled"] or self.is_active(d["id"]) or d.get("scheduled_date") == today:
+                    continue
+                if current.strftime("%H:%M") < d["time"]:
+                    continue
+                d["scheduled_date"] = today
+                self.save()
+                self.enqueue(d["id"],"backup")
+
+    def scheduler(self):
+        while True:
+            try:
+                self.scheduler_tick()
+            except Exception as e:
+                print("Scheduler:", e, file=sys.stderr,flush=True)
+            time.sleep(20)
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    server_version = "PiVault"
+    def log_message(self,*args):
+        pass
+
+    def trusted(self):
+        return self.headers.get("Host") in {f"127.0.0.1:{self.server.server_port}",f"localhost:{self.server.server_port}"}
+
+    def respond(self, status, body, content_type="application/json"):
+        if content_type == "application/json":
+            body = json.dumps(body).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length",str(len(body)))
+        self.send_header("Cache-Control","no-store")
+        self.send_header("X-Content-Type-Options","nosniff")
+        self.send_header("X-Frame-Options","DENY")
+        self.send_header("Referrer-Policy","no-referrer")
+        self.send_header("Content-Security-Policy","default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        if not self.trusted():
+            self.respond(403,{"error":"Invalid host"}); return
+        if self.path == "/api/state":
+            self.respond(200,{"token":self.server.token,**self.server.manager.snapshot()}); return
+        files = {"/":("index.html","text/html; charset=utf-8"),"/styles.css":("styles.css","text/css; charset=utf-8"),"/app.js":("app.js","text/javascript; charset=utf-8")}
+        if self.path in files:
+            path,mime=files[self.path]
+            self.respond(200,(BASE/path).read_bytes(),mime); return
+        self.respond(404,{"error":"Not found"})
+
+    def do_POST(self):
+        origin = self.headers.get("Origin")
+        if (not self.trusted() or origin != "http://"+self.headers.get("Host","")
+            or not secrets.compare_digest(self.headers.get("X-Pi-Vault-Token",""),self.server.token)):
+            self.respond(403,{"error":"Request blocked"}); return
+        try:
+            n = int(self.headers.get("Content-Length","0"))
+            if not 0 < n <= 16384 or self.headers.get_content_type() != "application/json":
+                raise ValueError("Invalid request")
+            raw = json.loads(self.rfile.read(n))
+            if not isinstance(raw,dict):
+                raise ValueError("Invalid request")
+            if self.path == "/api/device":
+                self.server.manager.upsert(raw)
+            elif self.path == "/api/action":
+                self.server.manager.action(raw.get("id"),raw.get("action"))
+            elif self.path == "/api/restore/disks":
+                self.respond(200,{"disks":self.server.manager.restore.disks()}); return
+            elif self.path == "/api/restore/prepare":
+                self.respond(200,self.server.manager.restore.prepare(raw)); return
+            elif self.path == "/api/restore/cancel":
+                self.server.manager.restore.cancel()
+            else:
+                self.respond(404,{"error":"Not found"}); return
+            self.respond(200,{"ok":True})
+        except (ValueError, TypeError, KeyError) as e:
+            self.respond(400,{"error":str(e)})
+        except Exception as e:
+            self.respond(500,{"error":str(e)})
+
+def agent_plist():
+    return Path.home()/"Library/LaunchAgents/com.local.pivault.plist"
+
+def install_agent():
+    if sys.platform != "darwin":
+        raise RuntimeError("LaunchAgent is only available on macOS.")
+    path = agent_plist()
+    path.parent.mkdir(exist_ok=True,parents=True)
+    STATE_DIR.mkdir(exist_ok=True,parents=True)
+    label = "com.local.pivault"
+    with (STATE_DIR/"instance.lock").open("a") as probe:
+        try:
+            fcntl.flock(probe,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise RuntimeError("Pi Vault is running. Finish all jobs and stop it before installing the service.")
+    domain = f"gui/{os.getuid()}"
+    subprocess.run(["launchctl","bootout",domain,str(path)],capture_output=True)
+    with path.open("wb") as f:
+        plistlib.dump({"Label":label,"ProgramArguments":[sys.executable,str(BASE/"app.py")],
+          "RunAtLoad":True,"KeepAlive":True,"ThrottleInterval":30,
+          "EnvironmentVariables":{"PIVAULT_STATE_DIR":str(STATE_DIR),"PIVAULT_BACKUP_DIR":str(BACKUP_DIR)},
+          "StandardOutPath":str(STATE_DIR/"service.log"),"StandardErrorPath":str(STATE_DIR/"service.log")},f)
+    subprocess.run(["launchctl","bootstrap",domain,str(path)],check=True)
+    print("Background service installed. Open http://127.0.0.1:8765")
+
+def uninstall_agent():
+    path = agent_plist()
+    subprocess.run(["launchctl","bootout",f"gui/{os.getuid()}",str(path)],capture_output=True)
+    path.unlink(missing_ok=True)
+    print("Background service removed. Backups and settings were kept.")
+
+def main():
+    parser=argparse.ArgumentParser()
+    parser.add_argument("--open",action="store_true")
+    parser.add_argument("--install-agent",action="store_true")
+    parser.add_argument("--uninstall-agent",action="store_true")
+    args=parser.parse_args()
+    os.umask(0o077)
+    if args.install_agent:
+        install_agent(); return
+    if args.uninstall_agent:
+        uninstall_agent(); return
+    STATE_DIR.mkdir(exist_ok=True,parents=True)
+    lockfile = (STATE_DIR/"instance.lock").open("a")
+    try:
+        fcntl.flock(lockfile,fcntl.LOCK_EX|fcntl.LOCK_NB)
+    except BlockingIOError:
+        if args.open:
+            webbrowser.open(f"http://127.0.0.1:{PORT}")
+        print("Pi Vault is already running.")
+        return
+    server=http.server.ThreadingHTTPServer(("127.0.0.1",PORT),Handler)
+    server.manager=Manager()
+    server.token=secrets.token_hex(32)
+    print(f"Pi Vault running at http://127.0.0.1:{PORT}",flush=True)
+    if args.open:
+        webbrowser.open(f"http://127.0.0.1:{PORT}")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("Stopping Pi Vault. Any active backup will be incomplete.",flush=True)
+    finally:
+        server.server_close()
+
+if __name__ == "__main__":
+    main()

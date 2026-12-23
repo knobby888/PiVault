@@ -1,0 +1,124 @@
+"use strict";
+const $ = id => document.getElementById(id);
+const state = {devices:[], storage:{}, token:""};
+const active = new Set(["Queued","Connecting","Imaging","Verifying","Finishing","Checking"]);
+let view = "overview";
+let alertTimer;
+function element(tag,cls,text){const el=document.createElement(tag);if(cls)el.className=cls;if(text!==undefined)el.textContent=text;return el;}
+function button(text,cls,fn,disabled=false){const b=element("button",cls,text);b.type="button";b.disabled=disabled;b.addEventListener("click",fn);return b;}
+function size(b){if(!Number.isFinite(b))return "—";if(b===0)return "0 B";let i=Math.min(Math.floor(Math.log(b)/Math.log(1024)),4);return (b/1024**i).toFixed(i>1?1:0)+" "+["B","KiB","MiB","GiB","TiB"][i];}
+function date(s){if(!s)return "Never";const d=new Date(s);return isNaN(d)?"Unknown":d.toLocaleString(undefined,{dateStyle:"medium",timeStyle:"short"});}
+function notice(message,good=false){clearTimeout(alertTimer);$("alert").textContent=message;$("alert").className=good?"success":"";$("alert").hidden=false;alertTimer=setTimeout(()=>{$("alert").hidden=true;},7000);}
+async function api(path,body){const r=await fetch(path,{method:"POST",headers:{"Content-Type":"application/json","X-Pi-Vault-Token":state.token},body:JSON.stringify(body)});const data=await r.json();if(!r.ok)throw new Error(data.error||"Request failed");return data;}
+async function action(d,kind){try{await api("/api/action",{id:d.id,action:kind});await refresh();}catch(e){notice(e.message);}}
+function openForm(d){const form=$("device-form");form.reset();for(const k of ["id","name","host","user","port","time","keep"]){if(d)form.elements[k].value=d[k];}form.elements.enabled.checked=!!d?.enabled;$("dialog-heading").textContent=d?"Edit Raspberry Pi":"Add Raspberry Pi";$("form-error").hidden=true;$("device-dialog").showModal();}
+function detail(parent,title,value){const wrap=element("div");wrap.append(element("small","",title),element("strong","",value));parent.append(wrap);}
+function renderDevice(d){
+ const j=d.job, busy=active.has(j?.stage), latest=d.backups[0], card=element("article","device");
+ const top=element("div","device-top");
+ const pi=element("div","pi-icon","▣");pi.setAttribute("aria-hidden","true");
+ const title=element("div","device-title");title.append(element("h3","",d.name),element("small","",d.user+"@"+d.host+":"+d.port));
+ let status=busy?j.stage:j?.stage==="Failed"?"Failed":d.last_result?.stage==="Failed"?"Last backup failed":latest?"Backed up":d.info?"Connected":"Not tested";
+ let style=busy?"running":status.includes("ailed")?"failed":latest||d.info?"good":"";
+ top.append(pi,title,element("span","status "+style,status));card.append(top);
+ const details=element("div","details");detail(details,"Last verified image",latest?date(latest.created):"Never");
+ detail(details,"Schedule",d.enabled?"Daily · "+d.time:"Manual only");
+ detail(details,"Detected disk",d.info?d.info.disk+" · "+size(d.info.bytes):"Not checked");
+ detail(details,"Stored images",d.backups.length+" / "+d.keep+" · "+size(d.backups.reduce((n,b)=>n+b.compressed_bytes,0)));
+ card.append(details);
+ const job=element("div","job-info");
+ if(busy&&j.total>0){const percent=Math.min(100,Math.floor(j.done/j.total*100));
+ const line=element("div","progress-top");line.append(element("b","",j.stage+" "+percent+"%"),element("span","",size(j.done)+" / "+size(j.total)));
+ const bar=element("div","progressbar"),fill=element("div");fill.style.width=percent+"%";bar.append(fill);job.append(line,bar);
+ const eta=j.speed>0?Math.max(0,Math.ceil((j.total-j.done)/j.speed/60)):null;
+ job.append(element("p","",j.speed>0?size(j.speed)+"/s"+(eta!==null?" · ~"+eta+" min remaining":""):"Preparing…"));
+ }else job.append(element("p","",j?.message||d.last_result?.message||"Run Test connection to confirm SSH access."));
+ card.append(job);
+ const controls=element("div","actions");controls.append(button("Back up now","primary",()=>action(d,"backup"),busy||restoreActive()),button("Test connection","secondary",()=>action(d,"test"),busy||restoreActive()));
+ if(busy)controls.append(button("Cancel","danger",()=>action(d,"cancel")));
+ else {controls.append(element("div","spacer"),button("Edit","secondary",()=>openForm(d)),button("Remove","secondary",()=>{if(confirm("Remove "+d.name+" from Pi Vault? Its existing images will remain on disk in "+d.folder))action(d,"remove");}));}
+ card.append(controls);return card;
+}
+function render(){
+ const ds=state.devices,storage=state.storage;
+ $("stat-pis").textContent=ds.length;$("stat-active").textContent=ds.filter(d=>active.has(d.job?.stage)).length+" active or queued jobs";
+ const images=ds.reduce((n,d)=>n+d.backups.length,0);$("stat-images").textContent=images;$("stat-storage").textContent=size(storage.backup_bytes);$("stat-free").textContent=size(storage.free);
+ $("disk-bar").style.width=storage.total?((storage.total-storage.free)/storage.total*100)+"%":"0%";$("disk-caption").textContent="of "+size(storage.total)+" volume";
+ $("storage-path").textContent=storage.path||"—";$("backup-all").disabled=restoreActive()||!ds.some(d=>!active.has(d.job?.stage));
+ const root=$("devices");root.replaceChildren();
+ if(!ds.length){const empty=element("div","empty");empty.append(element("div","empty-icon","▣"),element("h3","","Connect your first Raspberry Pi"),element("p","","Run the included Connect script on your Mac, then add your Pi to start a verified backup."),button("+ Add Raspberry Pi","primary",()=>openForm()),button("View setup instructions","secondary",()=>navigate("setup")));root.append(empty);}
+ else for(const d of ds)root.append(renderDevice(d));
+ const tbody=$("history-rows");tbody.replaceChildren();
+ for(const {d,b} of ds.flatMap(d=>d.backups.map(b=>({d,b}))).sort((a,b)=>b.b.file.localeCompare(a.b.file))){
+   const tr=element("tr");for(const value of [d.name,date(b.created),size(b.compressed_bytes),size(b.raw_bytes)])tr.append(element("td","",value));
+   const td=element("td");td.append(button("Copy path","secondary",async()=>{try{await navigator.clipboard.writeText(d.folder+"/"+b.file);notice("Image path copied.",true);}catch{notice(d.folder+"/"+b.file);}}));tr.append(td);tbody.append(tr);
+ }
+ $("history-empty").hidden=images>0;
+ renderRestore();
+ const activity=$("activity");activity.replaceChildren();
+ if(!state.events?.length)activity.append(element("div","empty-inline","No activity yet."));
+ for(const e of state.events||[]){const line=element("div","activity-line");const detail=element("div");detail.append(element("strong","",e.device+" · "+e.stage),element("p","",e.message));line.append(detail,element("small","",date(e.at)));activity.append(line);}
+}
+let refreshing=false;
+async function refresh(){if(refreshing)return;refreshing=true;try{const r=await fetch("/api/state",{cache:"no-store"});if(!r.ok)throw new Error("Dashboard offline");Object.assign(state,await r.json());$("connection").textContent="Local server online";document.querySelector(".dot").classList.remove("offline");render();}catch(e){$("connection").textContent="Server unavailable";document.querySelector(".dot").classList.add("offline");}finally{refreshing=false;}}
+function navigate(next){view=next;for(const id of ["overview","history","restore","setup"])$(id).hidden=id!==next;document.querySelectorAll(".nav").forEach(b=>b.classList.toggle("active",b.dataset.view===next));const content={overview:["Overview","Manage your Raspberry Pi backups, all from your Mac."],history:["Backup history","Browse your successfully verified disk images."],restore:["Restore a Raspberry Pi","Write a verified backup to a spare SD card."],setup:["Setup & recovery","Connect your devices and prepare for a safe restore."]};$("page-title").textContent=content[next][0];$("page-desc").textContent=content[next][1];if(next==="restore")renderRestore();}
+document.querySelectorAll(".nav").forEach(b=>b.addEventListener("click",()=>navigate(b.dataset.view)));
+$("add-top").addEventListener("click",()=>openForm());
+$("close-dialog").addEventListener("click",()=>$("device-dialog").close());
+$("cancel-dialog").addEventListener("click",()=>$("device-dialog").close());
+$("device-form").addEventListener("submit",async e=>{e.preventDefault();const f=e.currentTarget,raw=Object.fromEntries(new FormData(f));raw.enabled=f.elements.enabled.checked;const btn=f.querySelector("[type=submit]");btn.disabled=true;try{await api("/api/device",raw);$("device-dialog").close();navigate("overview");await refresh();}catch(err){$("form-error").textContent=err.message;$("form-error").hidden=false;}finally{btn.disabled=false;}});
+$("backup-all").addEventListener("click",async()=>{const eligible=state.devices.filter(d=>!active.has(d.job?.stage));if(!eligible.length)return;for(const d of eligible){try{await api("/api/action",{id:d.id,action:"backup"});}catch(e){notice(d.name+": "+e.message);}}await refresh();});
+let restoreDisks=[],restoreScanning=false,restorePreparing=false;
+const restoreFinal=new Set(["Complete","Failed","Cancelled","Expired"]);
+function restoreActive(){return !!state.restore?.stage&&!restoreFinal.has(state.restore.stage);}
+function restoreChoices(){
+ return state.devices.flatMap(d=>d.backups.map(b=>({id:d.id+"|"+b.file,d,b})));
+}
+function fillChoices(el,list,label){
+ const prior=el.value;
+ const options=[new Option(label,""),...list.map(x=>new Option(x.label,x.value))];
+ if(el.options.length===options.length&&options.every((o,i)=>o.value===el.options[i].value&&o.text===el.options[i].text))return;
+ el.replaceChildren(...options);if(options.some(o=>o.value===prior))el.value=prior;
+}
+function renderRestore(){
+ const choices=restoreChoices(),imageEl=$("restore-image"),diskEl=$("restore-disk"),confirmEl=$("restore-confirm");
+ fillChoices(imageEl,choices.map(x=>({value:x.id,label:x.d.name+" · "+date(x.b.created)+" · "+size(x.b.raw_bytes)})),"Select a backup…");
+ fillChoices(diskEl,restoreDisks.map(d=>({value:d.id+"|"+d.registry,label:d.name+" · "+d.id+" · "+size(d.size)})),"Select a detected card…");
+ const image=choices.find(x=>x.id===imageEl.value),disk=restoreDisks.find(d=>d.id+"|"+d.registry===diskEl.value);
+ $("restore-image-details").textContent=image?"Required capacity: "+image.b.raw_bytes.toLocaleString()+" bytes ("+size(image.b.raw_bytes)+")":"Select a verified backup first.";
+ const fits=!!image&&!!disk&&image.b.raw_bytes<=disk.size&&image.b.raw_bytes%disk.block===0;
+ $("restore-disk-details").textContent=disk?disk.size.toLocaleString()+" bytes · "+(image?(fits?"Capacity compatible":"Too small or incompatible block size"):"Select a backup to check capacity"):"Only verified writable removable disks are eligible.";
+ $("restore-confirm-hint").textContent=disk?"Type ERASE "+disk.id+" (all existing card contents will be lost).":"Select a destination first.";
+ const busy=restoreActive(),other=state.devices.some(d=>active.has(d.job?.stage));
+ $("restore-prepare").disabled=busy||other||restorePreparing||!fits||confirmEl.value!=="ERASE "+disk?.id;
+ imageEl.disabled=diskEl.disabled=confirmEl.disabled=busy||restorePreparing;
+ $("restore-scan").disabled=busy||restoreScanning||restorePreparing;
+ const r=state.restore||{},stage=r.stage||"No restore in progress";
+ $("restore-status").textContent=stage+(r.message?" — "+r.message:"");
+ const show=!!r.total&&!["Authorizing","Awaiting authorization"].includes(r.stage);
+ $("restore-progress-wrap").hidden=!show;
+ const percent=r.total?Math.min(100,Math.floor((r.done||0)/r.total*100)):0;
+ $("restore-percent").textContent=percent+"%";$("restore-bar").style.width=percent+"%";
+ $("restore-bytes").textContent=size(r.done||0)+" / "+size(r.total||0);
+ $("restore-rate").textContent=r.speed>0?size(r.speed)+"/s · ~"+Math.ceil((r.total-r.done)/r.speed/60)+" min remaining in this stage":"";
+ $("restore-authorization").hidden=!["Authorizing","Awaiting authorization"].includes(r.stage);
+ $("restore-cancel").hidden=r.stage!=="Awaiting authorization";
+}
+$("restore-image").addEventListener("change",renderRestore);
+$("restore-disk").addEventListener("change",()=>{$("restore-confirm").value="";renderRestore();});
+$("restore-confirm").addEventListener("input",renderRestore);
+$("restore-scan").addEventListener("click",async()=>{
+ restoreScanning=true;restoreDisks=[];$("restore-confirm").value="";renderRestore();
+ try{const result=await api("/api/restore/disks",{});restoreDisks=result.disks;if(!restoreDisks.length)notice("No eligible removable disks. Check that your card is inserted and unlocked.");}
+ catch(e){notice(e.message);}finally{restoreScanning=false;renderRestore();}
+});
+$("restore-prepare").addEventListener("click",async()=>{
+ const image=restoreChoices().find(x=>x.id===$("restore-image").value);
+ const disk=restoreDisks.find(d=>d.id+"|"+d.registry===$("restore-disk").value);
+ if(!image||!disk)return;
+ restorePreparing=true;renderRestore();
+ try{state.restore=await api("/api/restore/prepare",{device:image.d.id,file:image.b.file,disk:disk.id,registry:disk.registry,confirm:$("restore-confirm").value});$("restore-confirm").value="";}
+ catch(e){notice(e.message);}finally{restorePreparing=false;renderRestore();}
+});
+$("restore-cancel").addEventListener("click",async()=>{try{await api("/api/restore/cancel",{});await refresh();}catch(e){notice(e.message);}});
+refresh();setInterval(refresh,2000);

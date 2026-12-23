@@ -1,0 +1,196 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Pi Vault — Local backup manager</title>
+<link rel="stylesheet" href="/styles.css">
+<script defer src="/app.js"></script>
+</head>
+<body>
+<aside class="sidebar">
+  <div class="brand"><div class="brandmark"><span></span><span></span><span></span><span></span></div><div>Pi Vault<small>LOCAL BACKUP MANAGER</small></div></div>
+  <nav aria-label="Navigation">
+    <button class="nav active" data-view="overview"><span class="nav-icon">▦</span> Overview</button>
+    <button class="nav" data-view="history"><span class="nav-icon">◷</span> Backup history</button>
+    <button class="nav" data-view="restore"><span class="nav-icon">↶</span> Restore</button>
+    <button class="nav" data-view="setup"><span class="nav-icon">⚙</span> Setup &amp; recovery</button>
+  </nav>
+  <div class="sidebar-bottom"><div class="connection"><span class="dot"></span> <span id="connection">Connecting…</span></div><small>127.0.0.1 · Mac only</small></div>
+</aside>
+<main>
+  <header class="page-header">
+    <div><p class="eyebrow" id="eyebrow">YOUR BACKUP WORKSPACE</p><h1 id="page-title">Overview</h1><p id="page-desc">Manage your Raspberry Pi backups, all from your Mac.</p></div>
+    <button class="primary" id="add-top">+ Add Raspberry Pi</button>
+  </header>
+  <div id="alert" role="status" hidden></div>
+  <section id="overview">
+    <div class="stats">
+      <div class="stat"><div class="stat-label">Registered Pis <span>▣</span></div><strong id="stat-pis">—</strong><small id="stat-active">No active jobs</small></div>
+      <div class="stat"><div class="stat-label">Verified images <span>✓</span></div><strong id="stat-images">—</strong><small>Integrity checked on creation</small></div>
+      <div class="stat"><div class="stat-label">Backup storage <span>▤</span></div><strong id="stat-storage">—</strong><small>Tracked compressed images</small></div>
+      <div class="stat"><div class="stat-label">Available disk space <span>◔</span></div><strong id="stat-free">—</strong><div class="storagebar"><div id="disk-bar"></div></div><small id="disk-caption">Mac backup volume</small></div>
+    </div>
+    <div class="section-heading"><div><h2>Raspberry Pis</h2><p>Back up one Pi at a time while your services keep running.</p></div><button id="backup-all" class="secondary">Back up all</button></div>
+    <div id="devices" class="devices" aria-live="polite"></div>
+    <div class="note"><div class="note-icon">i</div><div><strong>About live backups</strong><p>Disk images are made while your Pi is running. Verification checks the complete image, compression and SHA-256, not filesystem consistency or bootability. Keep application exports and test a restore on a spare SD card.</p></div></div>
+  </section>
+  <section id="history" hidden>
+    <div class="section-heading"><div><h2>Verified backup images</h2><p>Each listed image passed a full read-back check when created.</p></div></div>
+    <div class="panel"><div class="table-wrap"><table><thead><tr><th>Raspberry Pi</th><th>Created</th><th>Size</th><th>Original disk</th><th>Location</th></tr></thead><tbody id="history-rows"></tbody></table></div><div id="history-empty" class="empty-inline">No verified images yet. Run your first backup from Overview.</div></div>
+    <div class="section-heading activity-head"><div><h2>Recent activity</h2><p>Saved job results and errors.</p></div></div>
+    <div id="activity" class="panel activity"></div>
+  </section>
+  <section id="restore" hidden>
+    <div class="note"><div class="note-icon">!</div><div><strong>Restoring erases the destination card.</strong><p>Insert only the spare SD card you intend to erase, using your built-in or external SD reader. Disconnect unrelated removable drives. Internal fixed disks, APFS disks and disks holding your backups are excluded. A verified live image is not a guarantee that the Pi will boot.</p></div></div>
+    <div class="restore-layout">
+      <div class="panel setup-panel restore-panel">
+        <h2>Choose a backup</h2>
+        <label for="restore-image">Verified disk image</label>
+        <select id="restore-image"><option value="">Select a backup…</option></select>
+        <p id="restore-image-details">The original disk size determines the required card capacity.</p>
+        <div class="form-divider"></div>
+        <div class="restore-heading"><h2>Choose destination</h2><button class="secondary" id="restore-scan">Scan for SD cards</button></div>
+        <label for="restore-disk">Eligible removable disks</label>
+        <select id="restore-disk"><option value="">Scan for SD cards…</option></select>
+        <p id="restore-disk-details">Pi Vault lists clearly identified writable removable media, including supported built-in SD readers.</p>
+        <div class="form-divider"></div>
+        <label for="restore-confirm">Type the erase confirmation shown below</label>
+        <input id="restore-confirm" autocomplete="off" placeholder="ERASE disk…" type="text">
+        <p id="restore-confirm-hint">Select a destination first.</p>
+        <button class="primary" id="restore-prepare" disabled>Start restore</button>
+      </div>
+      <div class="panel setup-panel restore-panel">
+        <h2>Restore progress</h2>
+        <div id="restore-status" class="restore-status" role="status" aria-live="polite">No restore in progress.</div>
+        <div id="restore-progress-wrap" hidden><div class="progress-top"><b id="restore-percent">0%</b><span id="restore-bytes"></span></div><div class="progressbar"><div id="restore-bar"></div></div><p id="restore-rate"></p></div>
+        <div id="restore-authorization" hidden>
+          <h3>Approve in Terminal</h3>
+          <p>A Terminal window opens automatically. Enter your Mac administrator password when prompted. No copying or pasting is required. Minimize the window afterwards; keep it open until restoration completes.</p>
+          <div class="actions"><button class="danger" id="restore-cancel">Cancel pending restore</button></div>
+        </div>
+        <div class="restore-steps"><h3>What happens next</h3><ol><li>Read and verify the entire compressed backup.</li><li>Check the selected disk again and unmount it.</li><li>Write the image directly to the SD card.</li><li>Flush and read back the written bytes for SHA-256 verification.</li></ol><p>After a successful restore, test the card in your Pi before relying on it. Keep the original card safe.</p></div>
+      </div>
+    </div>
+  </section>
+  <section id="setup" hidden>
+    <div class="panel setup-panel">
+      <h2>Connect a Raspberry Pi</h2>
+      <p>Complete these steps once for every Raspberry Pi you want to back up. You do not need to shut down the Pi, remove its SD card or install a separate app on it.</p>
+      <div class="note"><div class="note-icon">i</div><div><strong>Already using SSH?</strong><p>If you can already SSH from your Mac to the Raspberry Pi with a sudo-enabled account, skip straight to step 2. The Connect script installs the required Pi-side helper automatically.</p></div></div>
+    </div>
+
+    <div class="panel setup-panel">
+      <h2>1. Prepare the Raspberry Pi</h2>
+      <p><strong>Where:</strong> On the Raspberry Pi itself, using its local terminal or an existing trusted remote terminal. These instructions assume Raspberry Pi OS or a compatible Debian installation.</p>
+      <h3>Find your username and IP address</h3>
+      <div class="path">whoami</div>
+      <p>Note the username shown. It might be <code>pi</code>, or the username you created when installing Raspberry Pi OS.</p>
+      <div class="path">hostname -I</div>
+      <p>Note the Pi's local IPv4 address, such as <code>192.168.0.98</code>. If several addresses appear, use the address on your home LAN. You can also find this in your UniFi console under connected clients.</p>
+      <h3>Enable SSH if it is not already enabled</h3>
+      <div class="path">sudo systemctl enable --now ssh</div>
+      <p>Check that it is running:</p>
+      <div class="path">systemctl is-active ssh</div>
+      <p>Expected result: <strong>active</strong>. If the SSH service is not installed, you need to enable or install OpenSSH Server on the Pi before continuing. If you have no existing remote access, use a keyboard and display connected to the Pi.</p>
+      <h3>Confirm your account can use sudo</h3>
+      <div class="path">sudo -v</div>
+      <p>Enter your existing Pi account password if requested. No error means the account can proceed. A password may not be required on your Pi.</p>
+    </div>
+
+    <div class="panel setup-panel">
+      <h2>2. Check you can reach the Pi</h2>
+      <p><strong>Where:</strong> On your MacBook, in Terminal. If you already have working SSH to this Pi, skip this test.</p>
+      <div class="path">ssh pi@192.168.0.98</div>
+      <p>Replace <code>pi</code> and <code>192.168.0.98</code> with your actual username and IP address. If your SSH port is not 22, add <code>-p</code> followed by its port number.</p>
+      <p>If connecting for the first time, confirm the displayed SSH host fingerprint against the Pi using a trusted terminal on the Pi. For an Ed25519 host key, run the following <strong>on the Pi</strong>:</p>
+      <div class="path">sudo ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub</div>
+      <p>Only accept the host key on your Mac if it matches. If your Mac displays another key type, check the matching public host key on the Pi. Never ignore an unexpected host key change.</p>
+      <p>Once connected, type <code>exit</code> to return to the Mac's Terminal.</p>
+      <div class="note"><div class="note-icon">i</div><div><strong>Using different UniFi VLANs?</strong><p>The Mac must be allowed to initiate SSH connections to each Pi, normally TCP port 22, with return traffic permitted. No internet port forwarding is required. A connection timeout usually means the address, network or firewall needs checking.</p></div></div>
+    </div>
+
+    <div class="panel setup-panel">
+      <h2>3. Install Pi Vault's backup helper</h2>
+      <p><strong>Where:</strong> On your MacBook, not on the Pi. In Finder, open your extracted PiVault folder and double-click <strong>Connect a Raspberry Pi.command</strong>.</p>
+      <p>If macOS blocks the command file, open Terminal and run these commands if PiVault is in Downloads:</p>
+      <div class="path">cd ~/Downloads/PiVault</div>
+      <div class="path">bash "Connect a Raspberry Pi.command"</div>
+      <p>If you moved PiVault somewhere else, type <code>bash</code> followed by a space, drag the Connect command file from Finder into Terminal, then press Return.</p>
+      <h3>What to enter when prompted</h3>
+      <div class="table-wrap">
+        <table><thead><tr><th>Terminal prompt</th><th>What to enter</th><th>Example</th></tr></thead>
+          <tbody>
+            <tr><td>Pi IP address or hostname</td><td>Your Pi's actual LAN IP or hostname</td><td>192.168.0.98</td></tr>
+            <tr><td>Pi SSH username</td><td>Existing sudo-enabled Pi account</td><td>pi</td></tr>
+            <tr><td>SSH port [22]</td><td>Press Return for the default port</td><td>22</td></tr>
+            <tr><td>SSH password / sudo password</td><td>Your existing Pi credentials, when requested</td><td>Not stored in Pi Vault</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>Terminal does not show characters while you type passwords. This is normal. The script can ask for your credentials several times while copying files and installing the helper.</p>
+      <p>Wait for the message <strong>Success. Add the Pi in the dashboard</strong>. The setup creates a dedicated SSH key restricted to reading the Pi's boot disk and disk information. It leaves normal SSH access and your running services unchanged.</p>
+    </div>
+
+    <div class="panel setup-panel">
+      <h2>4. Add the Pi and run a test backup</h2>
+      <p><strong>Where:</strong> Here in Pi Vault's dashboard.</p>
+      <ol>
+        <li>Click <strong>Add Raspberry Pi</strong> at the top of the page.</li>
+        <li>Give the Pi a friendly name, such as Homebridge, Pi-hole or Zigbee2MQTT.</li>
+        <li>Enter the same hostname/IP, SSH username and port used in the Connect script. No password is required here.</li>
+        <li>Leave daily automatic backup switched off for now. Choose <strong>Save Raspberry Pi</strong>.</li>
+        <li>On Overview, click <strong>Test connection</strong>. Check the detected disk and capacity match your Pi's expected storage.</li>
+        <li>Click <strong>Back up now</strong>. Wait for both Imaging and Verifying to finish. A successful image appears in Backup history.</li>
+        <li>Test a restore to a spare SD card before enabling automatic backups. Then repeat steps 1–4 for each other Pi.</li>
+      </ol>
+    </div>
+
+    <div class="panel setup-panel">
+      <h2>Connection troubleshooting</h2>
+      <div class="table-wrap">
+        <table><thead><tr><th>Error or symptom</th><th>What to do</th></tr></thead>
+          <tbody>
+            <tr><td>Connection timed out</td><td>Check the Pi's current IP, your Mac's Wi-Fi/VLAN and UniFi rules. Try normal SSH from the Mac first.</td></tr>
+            <tr><td>Connection refused</td><td>Confirm the Pi's SSH service is active and the SSH port is correct.</td></tr>
+            <tr><td>Permission denied</td><td>Check your Pi username and SSH authentication. Make sure that account can use sudo. Rerun the Connect script after fixing the login.</td></tr>
+            <tr><td>Host key verification failed</td><td>Verify the host fingerprint from a trusted Pi session before correcting your Mac's known-hosts entry. Do not disable SSH host key checking.</td></tr>
+            <tr><td>Unexpected storage layout</td><td>Pi Vault supports a conventional single physical disk containing both root and boot. It will refuse unsupported layouts; do not force a guessed disk.</td></tr>
+            <tr><td>Unidentified developer warning</td><td>Use the Terminal method in step 3. Do not disable Gatekeeper globally.</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="panel setup-panel">
+      <h2>5. Desktop shortcut and daily backups</h2>
+      <ol>
+        <li>In Finder, right-click <strong>Start Pi Vault.command</strong> and choose <strong>Make Alias</strong>. Move the alias to your desktop and rename it Pi Vault. Keep the original application folder in its permanent location.</li>
+        <li>For automatic backups, use <strong>Edit</strong> on each Pi to enable a daily schedule and select a backup time and retention.</li>
+        <li>To run Pi Vault in the background, wait for current jobs to finish, stop the foreground app with Control-C in its Terminal, then open <strong>Install Background Service.command</strong> once.</li>
+        <li>Open <code>http://127.0.0.1:8765</code> any time to see the dashboard. The Mac must be awake and on the network when backups are due.</li>
+      </ol>
+    </div>
+
+    <div class="panel setup-panel"><h2>Backup location</h2><p>Images are stored locally on your Mac. Each registered Pi gets its own folder.</p><div class="path" id="storage-path">Loading…</div><p>Use Finder → Go → Go to Folder to open a path. Do not delete image sidecar JSON files if you want their backups listed here.</p></div>
+    <div class="panel setup-panel"><h2>Restore a Pi</h2><p>Use the new <strong>Restore</strong> tab for guided card detection, authorization, writing and full read-back verification. The manual Raspberry Pi Imager method below remains available.</p><ol><li>Find the desired <code>.img.gz</code> and its <code>.json</code> sidecar in Backup history.</li><li>Decompress a copy of the image with <code>gzip -dc</code> in Terminal; allow room for the original disk size.</li><li>Open Raspberry Pi Imager, choose <strong>Use custom</strong> and select the decompressed <code>.img</code>.</li><li>Write it to a blank SD card at least as large in actual bytes as the original disk. Double-check the destination: writing erases it.</li><li>Try the recovered card on a spare Pi or with the original Pi disconnected to avoid duplicate identities.</li></ol><p>See the included README for exact commands, scheduled backup setup and limitations.</p></div>
+  </section>
+  <footer>Pi Vault v1.2.1 <span>•</span> No cloud services <span>•</span> Local SSH backups</footer>
+</main>
+<dialog id="device-dialog">
+  <form id="device-form">
+    <div class="dialog-title"><div><h2 id="dialog-heading">Add Raspberry Pi</h2><p>Enter the details used in the Connect script.</p></div><button type="button" id="close-dialog" class="icon-button" aria-label="Close">×</button></div>
+    <input type="hidden" name="id">
+    <label>Display name<input name="name" required maxlength="80" placeholder="e.g. Homebridge"></label>
+    <label>IP address or hostname<input name="host" required placeholder="192.168.0.100 or raspberrypi.local"></label>
+    <div class="form-row"><label>SSH username<input name="user" required placeholder="pi"></label><label>SSH port<input name="port" type="number" min="1" max="65535" required value="22"></label></div>
+    <div class="form-divider"></div>
+    <label class="switch-label"><input type="checkbox" name="enabled"><span><b>Daily automatic backup</b><small>Runs when your Mac is awake and Pi Vault is running.</small></span></label>
+    <div class="form-row"><label>Daily time<input name="time" type="time" value="02:00" required></label><label>Keep verified images<input name="keep" type="number" value="7" min="1" max="90" required></label></div>
+    <p class="form-help">Older verified images are removed only after a new image completes successfully.</p>
+    <div id="form-error" role="alert" hidden></div>
+    <div class="form-actions"><button type="button" class="secondary" id="cancel-dialog">Cancel</button><button class="primary" type="submit">Save Raspberry Pi</button></div>
+  </form>
+</dialog>
+</body>
+</html>
