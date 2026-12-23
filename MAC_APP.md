@@ -1,4 +1,4 @@
-# Pi Vault 2.0 beta 2 — macOS application
+# Pi Vault 2.0 beta 3 — macOS application
 
 **Keep v1.2.1 as your tested recovery option.** The backup engine and raw-card
 writer are unchanged. The native interface and bundled Python require real Mac

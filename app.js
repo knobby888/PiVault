@@ -4,6 +4,46 @@ const state = {devices:[], storage:{}, token:""};
 const active = new Set(["Queued","Connecting","Imaging","Verifying","Finishing","Checking"]);
 let view = "overview";
 let alertTimer;
+let dialogOpener;
+function showDeviceDialog(){
+ const dialog=$("device-dialog");
+ dialogOpener=document.activeElement;
+ if(typeof dialog.showModal==="function"){
+  dialog.showModal();
+ }else{
+  $("device-modal-backdrop").hidden=false;
+  dialog.classList.add("dialog-fallback");
+  dialog.setAttribute("open","");
+  document.body.classList.add("device-modal-open");
+ }
+ dialog.scrollTop=0;
+ dialog.querySelector('[name="name"]').focus();
+}
+function closeDeviceDialog(){
+ const dialog=$("device-dialog");
+ if(dialog.classList.contains("dialog-fallback")){
+  dialog.removeAttribute("open");
+  dialog.classList.remove("dialog-fallback");
+  $("device-modal-backdrop").hidden=true;
+  document.body.classList.remove("device-modal-open");
+  if(dialogOpener && dialogOpener.isConnected)dialogOpener.focus();
+ }else if(typeof dialog.close==="function" && dialog.hasAttribute("open")){
+  dialog.close();
+ }
+}
+document.addEventListener("keydown",e=>{
+ const dialog=$("device-dialog");
+ if(!dialog.classList.contains("dialog-fallback"))return;
+ if(e.key==="Escape"){e.preventDefault();closeDeviceDialog();}
+ if(e.key==="Tab"){
+  const items=[...dialog.querySelectorAll('button:not(:disabled),input:not([type="hidden"]):not(:disabled)')];
+  if(!items.length)return;
+  const first=items[0],last=items[items.length-1];
+  if(e.shiftKey && (document.activeElement===first || !dialog.contains(document.activeElement))){e.preventDefault();last.focus();}
+  else if(!e.shiftKey && (document.activeElement===last || !dialog.contains(document.activeElement))){e.preventDefault();first.focus();}
+ }
+});
+
 function element(tag,cls,text){const el=document.createElement(tag);if(cls)el.className=cls;if(text!==undefined)el.textContent=text;return el;}
 function button(text,cls,fn,disabled=false){const b=element("button",cls,text);b.type="button";b.disabled=disabled;b.addEventListener("click",fn);return b;}
 function size(b){if(!Number.isFinite(b))return "—";if(b===0)return "0 B";let i=Math.min(Math.floor(Math.log(b)/Math.log(1024)),4);return (b/1024**i).toFixed(i>1?1:0)+" "+["B","KiB","MiB","GiB","TiB"][i];}
@@ -11,7 +51,7 @@ function date(s){if(!s)return "Never";const d=new Date(s);return isNaN(d)?"Unkno
 function notice(message,good=false){clearTimeout(alertTimer);$("alert").textContent=message;$("alert").className=good?"success":"";$("alert").hidden=false;alertTimer=setTimeout(()=>{$("alert").hidden=true;},7000);}
 async function api(path,body){const r=await fetch(path,{method:"POST",headers:{"Content-Type":"application/json","X-Pi-Vault-Token":state.token},body:JSON.stringify(body)});const data=await r.json();if(!r.ok)throw new Error(data.error||"Request failed");return data;}
 async function action(d,kind){try{await api("/api/action",{id:d.id,action:kind});await refresh();}catch(e){notice(e.message);}}
-function openForm(d){const form=$("device-form");form.reset();for(const k of ["id","name","host","user","port","time","keep"]){if(d)form.elements[k].value=d[k];}form.elements.enabled.checked=!!d?.enabled;$("dialog-heading").textContent=d?"Edit Raspberry Pi":"Add Raspberry Pi";$("form-error").hidden=true;$("device-dialog").showModal();}
+function openForm(d){const form=$("device-form");form.reset();for(const k of ["id","name","host","user","port","time","keep"]){if(d)form.elements[k].value=d[k];}form.elements.enabled.checked=!!d?.enabled;$("dialog-heading").textContent=d?"Edit Raspberry Pi":"Add Raspberry Pi";$("form-error").hidden=true;showDeviceDialog();}
 function detail(parent,title,value){const wrap=element("div");wrap.append(element("small","",title),element("strong","",value));parent.append(wrap);}
 function renderDevice(d){
  const j=d.job, busy=active.has(j?.stage), latest=d.backups[0], card=element("article","device");
@@ -64,9 +104,9 @@ async function refresh(){if(refreshing)return;refreshing=true;try{const r=await 
 function navigate(next){view=next;for(const id of ["overview","history","restore","setup"])$(id).hidden=id!==next;document.querySelectorAll(".nav").forEach(b=>b.classList.toggle("active",b.dataset.view===next));const content={overview:["Overview","Manage your Raspberry Pi backups, all from your Mac."],history:["Backup history","Browse your successfully verified disk images."],restore:["Restore a Raspberry Pi","Write a verified backup to a spare SD card."],setup:["Setup & recovery","Connect your devices and prepare for a safe restore."]};$("page-title").textContent=content[next][0];$("page-desc").textContent=content[next][1];if(next==="restore")renderRestore();}
 document.querySelectorAll(".nav").forEach(b=>b.addEventListener("click",()=>navigate(b.dataset.view)));
 $("add-top").addEventListener("click",()=>openForm());
-$("close-dialog").addEventListener("click",()=>$("device-dialog").close());
-$("cancel-dialog").addEventListener("click",()=>$("device-dialog").close());
-$("device-form").addEventListener("submit",async e=>{e.preventDefault();const f=e.currentTarget,raw=Object.fromEntries(new FormData(f));raw.enabled=f.elements.enabled.checked;const btn=f.querySelector("[type=submit]");btn.disabled=true;try{await api("/api/device",raw);$("device-dialog").close();navigate("overview");await refresh();}catch(err){$("form-error").textContent=err.message;$("form-error").hidden=false;}finally{btn.disabled=false;}});
+$("close-dialog").addEventListener("click",()=>closeDeviceDialog());
+$("cancel-dialog").addEventListener("click",()=>closeDeviceDialog());
+$("device-form").addEventListener("submit",async e=>{e.preventDefault();const f=e.currentTarget,raw=Object.fromEntries(new FormData(f));raw.enabled=f.elements.enabled.checked;const btn=f.querySelector("[type=submit]");btn.disabled=true;try{await api("/api/device",raw);closeDeviceDialog();navigate("overview");await refresh();}catch(err){$("form-error").textContent=err.message;$("form-error").hidden=false;}finally{btn.disabled=false;}});
 $("backup-all").addEventListener("click",async()=>{const eligible=state.devices.filter(d=>!active.has(d.job?.stage));if(!eligible.length)return;for(const d of eligible){try{await api("/api/action",{id:d.id,action:"backup"});}catch(e){notice(d.name+": "+e.message);}}await refresh();});
 let restoreDisks=[],restoreScanning=false,restorePreparing=false;
 const restoreFinal=new Set(["Complete","Failed","Cancelled","Expired"]);
