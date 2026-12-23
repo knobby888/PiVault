@@ -10,7 +10,7 @@ case "$arch" in
  x86_64) triple=x86_64; digest=869e0b30959beccc616ce14907439f4d0b3170c5830a2362dade07f07b0ed3b8 ;;
  *) echo "Unsupported Mac architecture."; exit 1 ;;
 esac
-version=2.0.0-beta.1
+version=2.0.0-beta.2
 pyver=3.12.15
 date=20261021
 archive="cpython-${pyver}+${date}-${triple}-apple-darwin-install_only.tar.gz"
@@ -34,10 +34,42 @@ chmod +x "$resources/Engine/"*.command "$resources/Engine/pi-setup.sh"
 cp Info.plist "$bundle/Contents/Info.plist"
 /usr/bin/plutil -lint "$bundle/Contents/Info.plist"
 # Icon is built locally with AppKit; no online image dependency.
-swiftc -target "$arch-apple-macos12.0" -framework AppKit MakeIcon.swift -o "$temp/make-icon"
+swiftc -target "$arch-apple-macos11.0" -framework AppKit MakeIcon.swift -o "$temp/make-icon"
 "$temp/make-icon" "$temp/AppIcon.iconset"
 /usr/bin/iconutil -c icns "$temp/AppIcon.iconset" -o "$resources/AppIcon.icns"
-swiftc -O -target "$arch-apple-macos12.0" -framework AppKit -framework WebKit PiVaultMac.swift -o "$bundle/Contents/MacOS/PiVault"
+swiftc -O -target "$arch-apple-macos11.0" -framework AppKit -framework WebKit PiVaultMac.swift -o "$bundle/Contents/MacOS/PiVault"
+# Fail the build if any Mach-O binary (including Python and its libraries)
+# targets a macOS release later than Big Sur. Also check the correct architecture.
+"$py" -I - "$bundle" "$arch" <<'PYCOMPAT'
+import pathlib, plistlib, re, subprocess, sys
+bundle, arch = pathlib.Path(sys.argv[1]), sys.argv[2]
+target = (11, 0, 0)
+with (bundle / "Contents/Info.plist").open("rb") as f:
+    assert plistlib.load(f)["LSMinimumSystemVersion"] == "11.0"
+mach_magic = {bytes.fromhex(m) for m in (
+    "feedface", "cefaedfe", "feedfacf", "cffaedfe", "cafebabe",
+    "bebafeca", "cafebabf", "bfbafeca")}
+checked = 0
+for p in bundle.rglob("*"):
+    if not p.is_file() or p.is_symlink():
+        continue
+    with p.open("rb") as f:
+        if f.read(4) not in mach_magic:
+            continue
+    info = subprocess.check_output(["/usr/bin/otool", "-arch", arch, "-l", str(p)], text=True)
+    versions = re.findall(r"cmd LC_BUILD_VERSION\s+cmdsize \d+\s+platform \S+\s+minos ([\d.]+)", info)
+    versions += re.findall(r"cmd LC_VERSION_MIN_MACOSX\s+cmdsize \d+\s+version ([\d.]+)", info)
+    if not versions:
+        raise SystemExit(f"No macOS deployment target found: {p}")
+    for v in versions:
+        parts = tuple(map(int, v.split(".")))
+        parts += (0,) * (3 - len(parts))
+        if parts > target:
+            raise SystemExit(f"Incompatible minimum macOS {v}: {p}")
+    checked += 1
+assert checked >= 2, "Expected native app and embedded Python Mach-O binaries"
+print(f"Verified {checked} Mach-O binaries target macOS 11.0 or earlier ({arch}).")
+PYCOMPAT
 # Test the exact bundled runtime before sealing it.
 PYTHONDONTWRITEBYTECODE=1 "$py" -m unittest -v test_app test_restore test_native
 "$py" -I -m compileall -q "$resources/python/lib/python3.12"

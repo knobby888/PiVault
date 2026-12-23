@@ -2,7 +2,7 @@ import AppKit
 import WebKit
 
 private let homeURL = URL(string: "http://127.0.0.1:8765/")!
-private let releases = URL(string: "https://github.com/knobby888/PiVault/releases")!
+private let releases = URL(string: "https://github.com/knobby888/PiVault/actions/workflows/mac-beta.yml")!
 
 final class PiVaultApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigationDelegate, WKUIDelegate {
     private var window: NSWindow!
