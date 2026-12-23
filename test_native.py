@@ -1,3 +1,4 @@
+import datetime as dt
 import http.server
 import json
 from pathlib import Path
@@ -94,3 +95,62 @@ class NativeTests(unittest.TestCase):
         self.assertEqual(data["Label"], service.LABEL)
         self.assertFalse(data["KeepAlive"])
         self.assertNotIn("sudo", data["ProgramArguments"])
+
+
+    def test_activity_endpoint_reports_backup_progress_and_queued(self):
+        d = self.manager.upsert({"name":"Office Pi","host":"pi.local","user":"pi","enabled":False})
+        self.manager.jobs[d["id"]] = {"stage":"Imaging","kind":"backup","done":25,"total":100}
+        code, activity = self.request("/api/native/activity")
+        self.assertEqual(code, 200)
+        self.assertEqual(activity["active"], [{"name":"Office Pi","stage":"Imaging","kind":"backup","percent":25}])
+        self.assertNotIn("token", activity)
+        self.assertNotIn("storage", activity)
+
+    def test_activity_reports_due_retry_and_restore(self):
+        with patch.object(app, "local_now", return_value=dt.datetime(2026, 12, 23, 1)):
+            self.manager.upsert({"name":"Pi","host":"pi.local","user":"pi","enabled":True})
+        with patch.object(app, "local_now", return_value=dt.datetime(2026, 12, 23, 3)), \
+                patch.object(self.manager.restore, "status", return_value={"stage":"Writing","total":100,"done":75}):
+            result = self.request("/api/native/activity")[1]
+        self.assertEqual(result["overdue"], 1)
+        self.assertEqual(result["active"][0]["kind"], "restore")
+        self.assertEqual(result["active"][0]["percent"], 75)
+
+    def test_upgrade_stops_same_path_old_service_gracefully(self):
+        old = {"version":"2.0.0-beta.3", "install":str(service.BASE)}
+        new = {"version":n.VERSION, "install":str(service.BASE)}
+        with patch.object(service, "ping", side_effect=[old,new]), \
+                patch.object(service, "graceful_stop") as stop, patch.object(service, "ensure_login_menu"):
+            service.start()
+            stop.assert_called_once_with(old)
+
+    def test_upgrade_never_stops_other_path_or_newer_version(self):
+        for p in ({"version":"2.0.0-beta.3", "install":"/another/app"},
+                  {"version":"2.0.0-beta.99", "install":str(service.BASE)}):
+            with patch.object(service, "ping", return_value=p), patch.object(service,"graceful_stop") as stop:
+                with self.assertRaises(RuntimeError):
+                    service.start()
+                stop.assert_not_called()
+
+    def test_graceful_stop_refuses_when_previous_service_busy(self):
+        old = {"version":"2.0.0-beta.3", "install":str(service.BASE)}
+        with patch.object(service, "ping", return_value=old), \
+                patch.object(service, "api", side_effect=[{"token":"safe-test"}, urllib.error.HTTPError(
+                    "http://localhost",409,"Busy",{},__import__("io").BytesIO(b'{"error":"Finish all jobs first."}'))]), \
+                patch.object(service, "launchctl") as launchctl:
+            with self.assertRaisesRegex(RuntimeError, "Finish all jobs first"):
+                service.graceful_stop(old)
+            launchctl.assert_not_called()
+
+    def test_menu_login_definition_no_superuser(self):
+        bundle = Path(self.tmp.name) / "Pi Vault.app"
+        base = bundle / "Contents/Resources/Engine"
+        base.mkdir(parents=True)
+        binary = bundle / "Contents/MacOS/PiVault"
+        binary.parent.mkdir()
+        binary.touch()
+        with patch.object(service, "BASE", base):
+            d = service.menu_definition()
+        self.assertEqual(d["ProgramArguments"], ["/usr/bin/open","-g","-a",str(bundle),"--args","--background"])
+        self.assertTrue(d["RunAtLoad"])
+        self.assertFalse(d["KeepAlive"])

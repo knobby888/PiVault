@@ -1,4 +1,4 @@
-"""User-level launchd service. No privileged installation, no network updater."""
+"""User-level launchd service with read-only GitHub update checks."""
 import argparse
 import json
 import os
@@ -12,6 +12,7 @@ import urllib.request
 from pathlib import Path
 
 import app
+import native_updates
 from native_backend import VERSION
 
 LABEL = "com.knobby888.pivault.native"
@@ -20,6 +21,8 @@ TARGET = DOMAIN + "/" + LABEL
 STATE = app.STATE_DIR
 RUNTIME = STATE / "native-agent.plist"
 LOGIN = Path.home() / "Library/LaunchAgents" / (LABEL + ".plist")
+MENU_LABEL = LABEL + ".menu"
+MENU_LOGIN = LOGIN.with_name(MENU_LABEL + ".plist")
 BASE = app.BASE
 URL = "http://127.0.0.1:8765"
 OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}),
@@ -84,8 +87,24 @@ def write_plist(path, data):
     os.replace(temp, path)
 
 
+def same_path_older(p):
+    if not isinstance(p, dict) or p.get("install") != str(BASE):
+        return False
+    try:
+        return native_updates.version_key(p.get("version")) < native_updates.version_key(VERSION)
+    except ValueError:
+        return False
+
+
 def start():
+    p = ping()
+    if same_path_older(p):
+        # Replacing the app in Applications can leave the older Python process
+        # alive. Ask its existing authenticated shutdown API to stop it, never
+        # force kill it or bypass its active backup/restore guard.
+        graceful_stop(p)
     if ours():
+        ensure_login_menu()
         return
     if loaded():
         # Never force-restart a service: it may be restoring a card.
@@ -95,17 +114,19 @@ def start():
         launchctl("bootstrap", DOMAIN, str(RUNTIME))
     for _ in range(60):
         if ours():
+            ensure_login_menu()
             return
         time.sleep(0.25)
     raise RuntimeError("Pi Vault could not start. Stop the old v1.2.1 Terminal/background service first, or inspect native-service.log in Application Support/Pi Vault.")
 
 
-def stop():
-    if not ours():
-        if loaded():
-            raise RuntimeError("Service status unavailable. Do not force-stop it during a possible restore.")
-        return
+def graceful_stop(expected):
+    if not isinstance(expected, dict):
+        raise RuntimeError("Pi Vault service status unavailable.")
     state = api("/api/state")
+    p = ping()
+    if not p or any(p.get(k) != expected.get(k) for k in ("version", "install")):
+        raise RuntimeError("Pi Vault service changed; retry after checking active jobs.")
     try:
         api("/api/native/stop", state["token"])
     except urllib.error.HTTPError as e:
@@ -118,13 +139,41 @@ def stop():
     raise RuntimeError("The service did not stop; no forced termination was attempted.")
 
 
+def stop():
+    if not ours():
+        if loaded():
+            raise RuntimeError("Service status unavailable. Do not force-stop it during a possible restore.")
+        return
+    graceful_stop(ping())
+
+
+def menu_definition():
+    bundle = BASE.parents[2]
+    if bundle.suffix != ".app" or not (bundle / "Contents/MacOS/PiVault").is_file():
+        raise RuntimeError("Pi Vault is not installed as a Mac app.")
+    return {"Label": MENU_LABEL,
+            "ProgramArguments": ["/usr/bin/open", "-g", "-a", str(bundle), "--args", "--background"],
+            "RunAtLoad": True, "KeepAlive": False}
+
+
+def ensure_login_menu():
+    # Upgrade existing users who already opted into startup at login. Keep the
+    # backend login agent as before; the second agent opens only the UI in the background.
+    if LOGIN.exists():
+        write_plist(LOGIN, definition())
+        write_plist(MENU_LOGIN, menu_definition())
+
+
 def login(enabled):
     if enabled:
         if not ours():
             raise RuntimeError("Open Pi Vault first.")
+        menu = menu_definition()
         write_plist(LOGIN, definition())
+        write_plist(MENU_LOGIN, menu)
     else:
         LOGIN.unlink(missing_ok=True)
+        MENU_LOGIN.unlink(missing_ok=True)
 
 
 def connect():
@@ -145,7 +194,7 @@ def connect():
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("action", choices=["start", "stop", "login-on", "login-off", "login-status", "connect"])
+    parser.add_argument("action", choices=["start", "stop", "login-on", "login-off", "login-status", "connect", "check-updates"])
     args = parser.parse_args()
     if sys.platform != "darwin" or os.geteuid() == 0:
         raise SystemExit("Requires a normal macOS user.")
@@ -153,7 +202,7 @@ def main():
     STATE.mkdir(parents=True, exist_ok=True)
     actions = {"start": start, "stop": stop, "login-on": lambda: login(True),
                "login-off": lambda: login(False), "login-status": lambda: print("on" if LOGIN.exists() else "off"),
-               "connect": connect}
+               "connect": connect, "check-updates": lambda: print(json.dumps(native_updates.check()))}
     try:
         actions[args.action]()
     except Exception as exc:

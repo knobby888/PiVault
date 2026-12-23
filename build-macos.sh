@@ -10,7 +10,7 @@ case "$arch" in
  x86_64) triple=x86_64; digest=869e0b30959beccc616ce14907439f4d0b3170c5830a2362dade07f07b0ed3b8 ;;
  *) echo "Unsupported Mac architecture."; exit 1 ;;
 esac
-version=2.0.0-beta.3
+version=2.0.0-beta.4
 pyver=3.12.15
 date=20261021
 archive="cpython-${pyver}+${date}-${triple}-apple-darwin-install_only.tar.gz"
@@ -27,7 +27,7 @@ tar -xzf "$temp/python.tar.gz" -C "$resources"
 py="$resources/python/bin/python3"
 test -x "$py"
 "$py" -I -c 'import sys; assert sys.version_info[:3] == (3, 12, 15); print(sys.version)'
-for f in app.py restore.py app.js index.html styles.css pi-setup.sh "Connect a Raspberry Pi.command" README.md native_backend.py native_service.py MAC_APP.md; do
+for f in app.py restore.py app.js index.html styles.css pi-setup.sh "Connect a Raspberry Pi.command" README.md native_backend.py native_service.py native_updates.py MAC_APP.md; do
   cp "$f" "$resources/Engine/"
 done
 chmod +x "$resources/Engine/"*.command "$resources/Engine/pi-setup.sh"
@@ -71,7 +71,7 @@ assert checked >= 2, "Expected native app and embedded Python Mach-O binaries"
 print(f"Verified {checked} Mach-O binaries target macOS 11.0 or earlier ({arch}).")
 PYCOMPAT
 # Test the exact bundled runtime before sealing it.
-PYTHONDONTWRITEBYTECODE=1 "$py" -m unittest -v test_app test_restore test_native
+PYTHONDONTWRITEBYTECODE=1 "$py" -m unittest -v test_app test_restore test_native test_updates
 "$py" -I -m compileall -q "$resources/python/lib/python3.12"
 # Ad-hoc signing is free: it is NOT Developer ID or notarization.
 while IFS= read -r -d '' f; do
@@ -86,7 +86,16 @@ ln -s /Applications "$temp/staging/Applications"
 mkdir -p dist
 out="$PWD/dist/PiVault-${version}-${arch}.dmg"
 if [[ -e "$out" ]]; then echo "Remove or move existing $out first."; exit 1; fi
-/usr/bin/hdiutil create -volname "Pi Vault 2.0 Beta" -srcfolder "$temp/staging" -format UDZO "$out"
+# The hosted macOS runner occasionally reports a transient "Resource busy".
+# Retry packaging only; the signed bundle and all tests have already passed.
+for attempt in 1 2 3; do
+  if /usr/bin/hdiutil create -volname "Pi Vault 2.0 Beta" -srcfolder "$temp/staging" -format UDZO "$out"; then
+    break
+  fi
+  rm -f "$out"
+  if [[ "$attempt" == 3 ]]; then exit 1; fi
+  sleep 10
+done
 /usr/bin/hdiutil verify "$out"
 (cd dist; /usr/bin/shasum -a 256 "$(basename "$out")" > "$(basename "$out").sha256")
 echo "Built: $out"

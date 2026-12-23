@@ -7,11 +7,39 @@ import threading
 from pathlib import Path
 import app
 
-VERSION = "2.0.0-beta.3"
+VERSION = "2.0.0-beta.4"
 
 
 class NativeManager(app.Manager):
     stopping = False
+
+    def activity(self):
+        """Small, local status response for the macOS menu bar (no image scans)."""
+        with self.lock:
+            active = []
+            overdue = 0
+            failed = 0
+            current = app.local_now()
+            for d in self.devices:
+                j = self.jobs.get(d["id"], {})
+                if self.is_active(d["id"]):
+                    total, done = j.get("total", 0), j.get("done", 0)
+                    active.append({"name":d.get("name", "Raspberry Pi"), "stage":j["stage"],
+                                   "kind":j.get("kind", "backup"),
+                                   "percent":min(100, max(0, round(100 * done / total))) if total else None})
+                if app.schedule_status(d, current)["overdue"]:
+                    overdue += 1
+                if d.get("last_result", {}).get("stage") == "Failed":
+                    failed += 1
+            restore = self.restore.status()
+            if restore and restore.get("stage") not in {"Complete", "Failed", "Cancelled", "Expired"}:
+                total, done = restore.get("total", 0), restore.get("done", 0)
+                active.insert(0, {"name":"SD card restore", "stage":restore.get("stage", "Restoring"),
+                                  "kind":"restore",
+                                  "percent":min(100, max(0, round(100 * done / total))) if total else None})
+            return {"active":active, "overdue":overdue, "failed":failed,
+                    "restore_failed":restore.get("stage") == "Failed" if restore else False,
+                    "stopping":self.stopping}
 
     def scheduler_tick(self, current=None):
         with self.lock:
@@ -21,6 +49,12 @@ class NativeManager(app.Manager):
 
 class NativeHandler(app.Handler):
     def do_GET(self):
+        if self.path == "/api/native/activity":
+            if not self.trusted():
+                self.respond(403, {"error":"Invalid host"})
+            else:
+                self.respond(200, self.server.manager.activity())
+            return
         if self.path == "/api/native/ping":
             if not self.trusted():
                 self.respond(403, {"error": "Invalid host"})

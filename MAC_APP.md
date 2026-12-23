@@ -1,4 +1,4 @@
-# Pi Vault 2.0 beta 3 — macOS application
+# Pi Vault 2.0 beta 4 — macOS application
 
 **Keep v1.2.1 as your tested recovery option.** The backup engine and raw-card
 writer are unchanged. The native interface and bundled Python require real Mac
@@ -6,8 +6,7 @@ testing, especially SD-card permissions. Do not erase an original Pi card.
 
 ## Install
 1. Finish all backups and restores in the old Pi Vault.
-2. If the old background service is installed, double-click its **Remove Background Service.command**.
-   Otherwise press Control-C in the old dashboard Terminal to stop it.
+2. For a previous native beta, select **Pi Vault → Stop Backup Service and Quit…**. Keep your start-at-login preference. For the older launcher, use **Remove Background Service.command** or Control-C in its Terminal after jobs finish.
 3. Download the Intel (x86_64) DMG inside the ZIP from the GitHub Actions build. The current build targets Intel Macs running macOS 11 (Big Sur) or newer.
    In Apple menu → About This Mac, check Processor or Chip.
 4. Open the DMG and drag **Pi Vault** to Applications. Eject the DMG.
@@ -23,15 +22,28 @@ testing, especially SD-card permissions. Do not erase an original Pi card.
 - Use the **Devices → Connect a Raspberry Pi…** menu for the original setup script.
 - Restore works as before: select image/card, enter the exact erase phrase, approve
   your Mac password in the automatically opened Terminal window, and wait for verification.
-- **Quit Pi Vault** closes the native window; the background backup service remains active.
-- **Start backups at login** is an optional menu toggle, off by default.
+- Close the main window to keep the macOS menu bar monitor running. **Quit Pi Vault**
+  exits the monitor but leaves the backup service active.
+- **Start backups at login** is an optional menu toggle, off by default. When enabled,
+  the service and menu bar monitor run at login; existing enabled preferences are retained.
 - **Stop Backup Service and Quit…** gracefully refuses to stop while a job is active.
-- **Check for Updates…** opens the GitHub Actions installer build page. No automatic update,
-  network request, or code installation occurs in the background.
+- Each Pi can use a daily, weekly or monthly schedule at your Mac's local time.
+  Monthly days 29–31 use the last day in shorter months. Missed runs catch up once
+  instead of replaying every missed day. Failed scheduled jobs retry every 15 minutes;
+  only verified completion satisfies the run. Cancelling skips the due occurrence.
+- **Check for Updates…** checks completed successful builds for a newer version for
+  this Mac's architecture and offers the exact download link. Automatic checks run
+  once per day while the monitor is open and can be disabled from the app or menu bar.
+  Only public GitHub metadata is queried; no credentials or backup data are transmitted.
+  GitHub artifact downloads require sign-in. The unsigned beta is not silently installed:
+  verify the DMG, finish jobs, stop the service, then replace the application.
+- If the previous version is still running at the same install path, Beta 4 asks it
+  to stop through its authenticated local shutdown API. It never interrupts jobs or
+  force-kills a different installation.
 
 ## Roll back
 Finish active jobs, turn off **Start backups at login**, then use **Stop Backup
-Service and Quit…**. Reopen your original v1.2.1 app. No migration is required.
+Service and Quit…**. Disable automatic schedules before reopening an older app that supports only daily schedules. No backup data migration is required.
 Do not remove your backups, SSH keys or application support folder.
 
 ## Build from source on a Mac

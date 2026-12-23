@@ -106,16 +106,137 @@ class Tests(unittest.TestCase):
     def test_test_connection(self):
         self.assertEqual(self.runjob("test"),"Complete")
         self.assertEqual(self.m.get(self.i)["info"]["disk"],"/dev/mmcblk0")
+    def configure_schedule(self, when, **kwargs):
+        with mock.patch.object(app, "local_now", return_value=when):
+            return self.m.upsert({**self.m.get(self.i), "enabled": True, **kwargs})
+
+    def scheduled_job(self, current):
+        with mock.patch.object(app, "local_now", return_value=current):
+            self.m.run_job(self.m.q.get_nowait())
+
     def test_schedule_only_once(self):
-        self.m.upsert({**self.d,"enabled":True})
-        morning=dt.datetime(2026,12,22,1,59)
+        morning = dt.datetime(2026, 12, 22, 1, 59)
+        self.configure_schedule(morning)
         self.m.scheduler_tick(morning)
         self.assertTrue(self.m.q.empty())
         self.m.scheduler_tick(morning.replace(hour=3))
-        self.assertEqual(self.m.q.qsize(),1)
-        self.m.run_job(self.m.q.get_nowait())
+        self.assertEqual(self.m.q.qsize(), 1)
+        self.scheduled_job(morning.replace(hour=3))
         self.m.scheduler_tick(morning.replace(hour=4))
         self.assertTrue(self.m.q.empty())
+        self.assertEqual(app.due_datetime(self.m.get(self.i)), dt.datetime(2026, 12, 23, 2))
+
+    def test_weekly_day_and_missed_backup(self):
+        # Monday 09:30, missed while the Mac was off for several weeks.
+        start = dt.datetime(2026, 12, 22, 10)
+        d = self.configure_schedule(start, frequency="weekly", weekday=0, time="09:30")
+        self.assertEqual(app.due_datetime(d), dt.datetime(2026, 12, 28, 9, 30))
+        later = dt.datetime(2027, 1, 14, 10)
+        # Restart must recover the missed date, not set it to next week.
+        self.m = app.Manager(self.m.state_dir, self.m.backup_dir, start=False)
+        self.m.scheduler_tick(later)
+        self.assertEqual(self.m.q.qsize(), 1)
+        self.m.scheduler_tick(later)
+        self.assertEqual(self.m.q.qsize(), 1)
+        self.scheduled_job(later)
+        self.assertEqual(app.due_datetime(self.m.get(self.i)), dt.datetime(2027, 1, 18, 9, 30))
+        self.m.scheduler_tick(later)
+        self.assertTrue(self.m.q.empty())
+
+    def test_monthly_short_month_and_leap_year(self):
+        d = self.configure_schedule(dt.datetime(2027, 1, 30), frequency="monthly", month_day=31, time="03:30")
+        self.assertEqual(app.due_datetime(d), dt.datetime(2027, 1, 31, 3, 30))
+        self.assertEqual(app.next_occurrence(d, dt.datetime(2027, 1, 31, 3, 30)), dt.datetime(2027, 2, 28, 3, 30))
+        self.assertEqual(app.next_occurrence(d, dt.datetime(2028, 1, 31, 3, 30)), dt.datetime(2028, 2, 29, 3, 30))
+        self.assertEqual(app.next_occurrence(d, dt.datetime(2027, 12, 31, 3, 30)), dt.datetime(2028, 1, 31, 3, 30))
+
+    def test_failed_scheduled_backup_retries_after_restart(self):
+        t = dt.datetime(2026, 12, 23, 1, 59)
+        self.configure_schedule(t)
+        due = t.replace(hour=2, minute=0)
+        self.m.scheduler_tick(due)
+        with mock.patch.object(app, "remote_info", side_effect=RuntimeError("Pi offline")):
+            self.scheduled_job(due)
+        d = self.m.get(self.i)
+        self.assertEqual(app.due_datetime(d), due)
+        self.assertEqual(d["schedule_retry_at"], due.timestamp() + app.RETRY_SECONDS)
+        self.m = app.Manager(self.m.state_dir, self.m.backup_dir, start=False)
+        self.m.scheduler_tick(due + dt.timedelta(minutes=14))
+        self.assertTrue(self.m.q.empty())
+        retry = due + dt.timedelta(minutes=15)
+        self.m.scheduler_tick(retry)
+        self.assertEqual(self.m.q.qsize(), 1)
+        self.scheduled_job(retry)
+        self.assertEqual(app.due_datetime(self.m.get(self.i)), due + dt.timedelta(days=1))
+        self.assertNotIn("schedule_retry_at", self.m.get(self.i))
+
+    def test_restore_defers_due_job(self):
+        t = dt.datetime(2026, 12, 23, 1, 59)
+        self.configure_schedule(t)
+        due = t.replace(hour=2, minute=0)
+        with mock.patch.object(self.m.restore, "busy", return_value=True):
+            self.m.scheduler_tick(due)
+            self.assertTrue(self.m.q.empty())
+        self.m.scheduler_tick(due + dt.timedelta(hours=1))
+        self.assertEqual(self.m.q.qsize(), 1)
+
+    def test_cancel_skips_occurrence_only(self):
+        t = dt.datetime(2026, 12, 23, 1, 59)
+        self.configure_schedule(t)
+        due = t.replace(hour=2, minute=0)
+        self.m.scheduler_tick(due)
+        self.m.action(self.i, "cancel")
+        self.scheduled_job(due)
+        self.assertEqual(app.due_datetime(self.m.get(self.i)), due + dt.timedelta(days=1))
+        self.m.scheduler_tick(due + dt.timedelta(hours=1))
+        self.assertTrue(self.m.q.empty())
+        self.m.scheduler_tick(due + dt.timedelta(days=1))
+        self.assertEqual(self.m.q.qsize(), 1)
+
+    def test_manual_backup_fulfils_due_but_test_connection_does_not(self):
+        t = dt.datetime(2026, 12, 23, 1, 59)
+        self.configure_schedule(t)
+        due = t.replace(hour=2, minute=0)
+        self.m.action(self.i, "test")
+        self.scheduled_job(due)
+        self.assertEqual(app.due_datetime(self.m.get(self.i)), due)
+        self.m.action(self.i, "backup")
+        self.scheduled_job(due)
+        self.assertEqual(app.due_datetime(self.m.get(self.i)), due + dt.timedelta(days=1))
+
+    def test_edit_retention_preserves_due_and_disable_clears_due(self):
+        t = dt.datetime(2026, 12, 23, 1, 59)
+        d = self.configure_schedule(t, frequency="weekly", weekday=4)
+        original = d["schedule_due"]
+        with mock.patch.object(app, "local_now", return_value=t+dt.timedelta(days=10)):
+            d = self.m.upsert({**d, "keep": 5})
+            self.assertEqual(d["schedule_due"], original)
+            d = self.m.upsert({**d, "enabled": False})
+            self.assertIsNone(d["schedule_due"])
+            d = self.m.upsert({**d, "enabled": True, "frequency": "monthly", "month_day": 15})
+            self.assertEqual(app.due_datetime(d), dt.datetime(2027, 1, 15, 2))
+
+    def test_migrate_legacy_daily_queued_marker_not_success(self):
+        t = dt.datetime(2026, 12, 23, 10)
+        d = self.m.get(self.i)
+        for k in ("frequency", "weekday", "month_day", "schedule_due", "schedule_key"):
+            d.pop(k, None)
+        d.update(enabled=True, created="2026-12-01T00:00:00", scheduled_date="2026-12-23")
+        self.m.save()
+        with mock.patch.object(app, "local_now", return_value=t):
+            self.m = app.Manager(self.m.state_dir, self.m.backup_dir, start=False)
+        d = self.m.get(self.i)
+        self.assertEqual(d["frequency"], "daily")
+        self.assertEqual(app.due_datetime(d), dt.datetime(2026, 12, 23, 2))
+        self.assertEqual(d["keep"], 2)
+        self.m.scheduler_tick(t)
+        self.assertEqual(self.m.q.qsize(), 1)
+
+    def test_invalid_schedule(self):
+        for change in ({"frequency":"hourly"}, {"month_day":32}, {"weekday":7}):
+            with self.assertRaises(ValueError):
+                self.m.upsert({**self.d, **change})
+
     def test_validate_inputs_and_duplicate(self):
         for override in [{"host":"-bad"},{"port":0},{"time":"25:00"},{"keep":0},{"user":"bad user"}]:
             with self.assertRaises(ValueError):

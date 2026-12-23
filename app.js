@@ -36,7 +36,7 @@ document.addEventListener("keydown",e=>{
  if(!dialog.classList.contains("dialog-fallback"))return;
  if(e.key==="Escape"){e.preventDefault();closeDeviceDialog();}
  if(e.key==="Tab"){
-  const items=[...dialog.querySelectorAll('button:not(:disabled),input:not([type="hidden"]):not(:disabled)')];
+  const items=[...dialog.querySelectorAll('button:not(:disabled),input:not([type="hidden"]):not(:disabled),select:not(:disabled)')].filter(item=>item.getClientRects().length);
   if(!items.length)return;
   const first=items[0],last=items[items.length-1];
   if(e.shiftKey && (document.activeElement===first || !dialog.contains(document.activeElement))){e.preventDefault();last.focus();}
@@ -51,7 +51,39 @@ function date(s){if(!s)return "Never";const d=new Date(s);return isNaN(d)?"Unkno
 function notice(message,good=false){clearTimeout(alertTimer);$("alert").textContent=message;$("alert").className=good?"success":"";$("alert").hidden=false;alertTimer=setTimeout(()=>{$("alert").hidden=true;},7000);}
 async function api(path,body){const r=await fetch(path,{method:"POST",headers:{"Content-Type":"application/json","X-Pi-Vault-Token":state.token},body:JSON.stringify(body)});const data=await r.json();if(!r.ok)throw new Error(data.error||"Request failed");return data;}
 async function action(d,kind){try{await api("/api/action",{id:d.id,action:kind});await refresh();}catch(e){notice(e.message);}}
-function openForm(d){const form=$("device-form");form.reset();for(const k of ["id","name","host","user","port","time","keep"]){if(d)form.elements[k].value=d[k];}form.elements.enabled.checked=!!d?.enabled;$("dialog-heading").textContent=d?"Edit Raspberry Pi":"Add Raspberry Pi";$("form-error").hidden=true;showDeviceDialog();}
+const weekdays=["Monday","Tuesday","Wednesday","Thursday","Friday","Saturday","Sunday"];
+function updateScheduleForm(){
+ const form=$("device-form"), enabled=form.elements.enabled.checked, freq=form.elements.frequency.value;
+ $("schedule-fields").classList.toggle("schedule-disabled",!enabled);
+ $("schedule-weekday").hidden=freq!=="weekly";
+ $("schedule-monthday").hidden=freq!=="monthly";
+ for(const k of ["frequency","time","weekday","month_day"]) {
+  const el=form.elements[k];
+  // Keep values in FormData (including when a schedule is turned off).
+  if(k==="month_day"){el.required=enabled && freq==="monthly";el.disabled=freq!=="monthly";}
+  if(k==="weekday")el.disabled=freq!=="weekly";
+  if(k==="time")el.required=enabled;
+ }
+}
+function openForm(d){
+ const form=$("device-form");form.reset();
+ for(const k of ["id","name","host","user","port","time","keep","frequency","weekday","month_day"]){if(d && d[k]!==undefined)form.elements[k].value=d[k];}
+ form.elements.enabled.checked=!!d?.enabled;updateScheduleForm();
+ $("dialog-heading").textContent=d?"Edit Raspberry Pi":"Add Raspberry Pi";$("form-error").hidden=true;showDeviceDialog();
+}
+function scheduleLabel(d){
+ if(!d.enabled)return "Manual only";
+ if(d.frequency==="weekly")return "Weekly · "+weekdays[d.weekday]+" · "+d.time;
+ if(d.frequency==="monthly")return "Monthly · Day "+d.month_day+" · "+d.time;
+ return "Daily · "+d.time;
+}
+function nextBackupLabel(d){
+ if(!d.enabled)return "Not scheduled";
+ const s=d.schedule||{};
+ if(s.retry_at)return "Retry "+date(s.retry_at);
+ if(s.overdue)return "Due · catches up automatically";
+ return s.next_due?date(s.next_due):"Waiting for schedule";
+}
 function detail(parent,title,value){const wrap=element("div");wrap.append(element("small","",title),element("strong","",value));parent.append(wrap);}
 function renderDevice(d){
  const j=d.job, busy=active.has(j?.stage), latest=d.backups[0], card=element("article","device");
@@ -62,7 +94,8 @@ function renderDevice(d){
  let style=busy?"running":status.includes("ailed")?"failed":latest||d.info?"good":"";
  top.append(pi,title,element("span","status "+style,status));card.append(top);
  const details=element("div","details");detail(details,"Last verified image",latest?date(latest.created):"Never");
- detail(details,"Schedule",d.enabled?"Daily · "+d.time:"Manual only");
+ detail(details,"Schedule",scheduleLabel(d));
+ if(d.enabled)detail(details,"Next backup",nextBackupLabel(d));
  detail(details,"Detected disk",d.info?d.info.disk+" · "+size(d.info.bytes):"Not checked");
  detail(details,"Stored images",d.backups.length+" / "+d.keep+" · "+size(d.backups.reduce((n,b)=>n+b.compressed_bytes,0)));
  card.append(details);
@@ -103,10 +136,12 @@ let refreshing=false;
 async function refresh(){if(refreshing)return;refreshing=true;try{const r=await fetch("/api/state",{cache:"no-store"});if(!r.ok)throw new Error("Dashboard offline");Object.assign(state,await r.json());$("connection").textContent="Local server online";document.querySelector(".dot").classList.remove("offline");render();}catch(e){$("connection").textContent="Server unavailable";document.querySelector(".dot").classList.add("offline");}finally{refreshing=false;}}
 function navigate(next){view=next;for(const id of ["overview","history","restore","setup"])$(id).hidden=id!==next;document.querySelectorAll(".nav").forEach(b=>b.classList.toggle("active",b.dataset.view===next));const content={overview:["Overview","Manage your Raspberry Pi backups, all from your Mac."],history:["Backup history","Browse your successfully verified disk images."],restore:["Restore a Raspberry Pi","Write a verified backup to a spare SD card."],setup:["Setup & recovery","Connect your devices and prepare for a safe restore."]};$("page-title").textContent=content[next][0];$("page-desc").textContent=content[next][1];if(next==="restore")renderRestore();}
 document.querySelectorAll(".nav").forEach(b=>b.addEventListener("click",()=>navigate(b.dataset.view)));
+$("device-form").elements.enabled.addEventListener("change",updateScheduleForm);
+$("device-form").elements.frequency.addEventListener("change",updateScheduleForm);
 $("add-top").addEventListener("click",()=>openForm());
 $("close-dialog").addEventListener("click",()=>closeDeviceDialog());
 $("cancel-dialog").addEventListener("click",()=>closeDeviceDialog());
-$("device-form").addEventListener("submit",async e=>{e.preventDefault();const f=e.currentTarget,raw=Object.fromEntries(new FormData(f));raw.enabled=f.elements.enabled.checked;const btn=f.querySelector("[type=submit]");btn.disabled=true;try{await api("/api/device",raw);closeDeviceDialog();navigate("overview");await refresh();}catch(err){$("form-error").textContent=err.message;$("form-error").hidden=false;}finally{btn.disabled=false;}});
+$("device-form").addEventListener("submit",async e=>{e.preventDefault();const f=e.currentTarget,raw=Object.fromEntries(new FormData(f));raw.enabled=f.elements.enabled.checked;if(raw.frequency!=="monthly")raw.month_day="1";if(raw.frequency!=="weekly")raw.weekday="0";if(!raw.time)raw.time="02:00";const btn=f.querySelector("[type=submit]");btn.disabled=true;try{await api("/api/device",raw);closeDeviceDialog();navigate("overview");await refresh();}catch(err){$("form-error").textContent=err.message;$("form-error").hidden=false;}finally{btn.disabled=false;}});
 $("backup-all").addEventListener("click",async()=>{const eligible=state.devices.filter(d=>!active.has(d.job?.stage));if(!eligible.length)return;for(const d of eligible){try{await api("/api/action",{id:d.id,action:"backup"});}catch(e){notice(d.name+": "+e.message);}}await refresh();});
 let restoreDisks=[],restoreScanning=false,restorePreparing=false;
 const restoreFinal=new Set(["Complete","Failed","Cancelled","Expired"]);

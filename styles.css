@@ -29,3 +29,9 @@ body.device-modal-open{overflow:hidden}
  dialog[open]{padding:18px}
 }
 @media(max-width:400px){.form-row{grid-template-columns:minmax(0,1fr)}.form-actions button{white-space:normal}}
+
+/* Scheduling fields fit the same scrollable modal on Big Sur. */
+.schedule-fields{display:grid;gap:12px}
+.schedule-fields select{width:100%;min-width:0;font:inherit;border:1px solid var(--line);border-radius:7px;padding:9px 11px;background:white;color:var(--ink)}
+.schedule-disabled{opacity:.65}
+.schedule-fields small{font-weight:400}

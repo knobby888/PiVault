@@ -1,8 +1,37 @@
 import AppKit
+import Foundation
 import WebKit
 
 private let homeURL = URL(string: "http://127.0.0.1:8765/")!
 private let releases = URL(string: "https://github.com/knobby888/PiVault/actions/workflows/mac-beta.yml")!
+private let activityURL = URL(string: "http://127.0.0.1:8765/api/native/activity")!
+
+private struct JobInfo: Decodable {
+    let name: String
+    let stage: String
+    let kind: String
+    let percent: Int?
+    var description: String {
+        return name + " — " + stage + (percent.map { " \($0)%" } ?? "")
+    }
+}
+
+private struct ActivityInfo: Decodable {
+    let active: [JobInfo]
+    let overdue: Int
+    let failed: Int
+    let restore_failed: Bool
+    let stopping: Bool
+}
+
+private struct UpdateInfo: Codable {
+    let current: String
+    let latest: String
+    let available: Bool
+    let run_url: String
+    let download_url: String
+}
+
 
 final class PiVaultApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigationDelegate, WKUIDelegate {
     private var window: NSWindow!
@@ -13,16 +42,51 @@ final class PiVaultApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNav
     private var loginEnabled = false
     private var loginItem: NSMenuItem!
     private var backendReady = false
+    private var statusItem: NSStatusItem!
+    private var activityHeading: NSMenuItem!
+    private var activityLines: [NSMenuItem] = []
+    private var updateHeading: NSMenuItem!
+    private var downloadMenuItem: NSMenuItem!
+    private var autoUpdateItems: [NSMenuItem] = []
+    private var activityTimer: Timer?
+    private var polling = false
+    private var latestActivity: ActivityInfo?
+    private var updateBusy = false
+    private var showUpdateResult = false
+    private var availableUpdate: UpdateInfo?
+    private let defaults = UserDefaults.standard
+    private var installedVersion: String { Bundle.main.object(forInfoDictionaryKey: "PiVaultVersion") as? String ?? "2.0.0-beta.4" }
+    private var autoUpdates: Bool { defaults.bool(forKey: "AutoCheckUpdates") }
+    private let statusSession: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 3
+        config.timeoutIntervalForResource = 5
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        return URLSession(configuration: config)
+    }()
     private var resources: URL { Bundle.main.resourceURL! }
     private var engine: URL { resources.appendingPathComponent("Engine") }
     private var python: URL { resources.appendingPathComponent("python/bin/python3") }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
+        defaults.register(defaults: ["AutoCheckUpdates": true])
+        if let data = defaults.data(forKey: "PiVaultUpdateInfo"),
+           let cached = try? JSONDecoder().decode(UpdateInfo.self, from: data),
+           cached.current == installedVersion {
+            availableUpdate = cached.available ? cached : nil
+        }
         makeMenus()
         makeWindow()
-        showWindow()
+        makeStatusMenu()
+        if !CommandLine.arguments.contains("--background") { showWindow() }
         start()
+        activityTimer = Timer(timeInterval: 3, repeats: true) { [weak self] _ in
+            self?.pollActivity()
+            self?.maybeCheckUpdates()
+        }
+        if let timer = activityTimer { RunLoop.main.add(timer, forMode: .common) }
+        maybeCheckUpdates()
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -33,6 +97,7 @@ final class PiVaultApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNav
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
     @objc private func showWindow() {
+        if window.isMiniaturized { window.deminiaturize(nil) }
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
     }
@@ -51,6 +116,10 @@ final class PiVaultApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNav
         loginItem.target = self
         let updates = menu.addItem(withTitle: "Check for Updates…", action: #selector(checkUpdates), keyEquivalent: "")
         updates.target = self
+        let auto = menu.addItem(withTitle: "Automatically check for updates", action: #selector(toggleAutoUpdates), keyEquivalent: "")
+        auto.target = self
+        auto.state = autoUpdates ? .on : .off
+        autoUpdateItems.append(auto)
         let stop = menu.addItem(withTitle: "Stop Backup Service and Quit…", action: #selector(stopAndQuit), keyEquivalent: "")
         stop.target = self
         menu.addItem(NSMenuItem.separator())
@@ -116,7 +185,7 @@ final class PiVaultApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNav
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1200, height: 800),
                           styleMask: [.titled, .closable, .miniaturizable, .resizable],
                           backing: .buffered, defer: false)
-        window.title = "Pi Vault — Beta"
+        window.title = "Pi Vault — " + installedVersion
         window.minSize = NSSize(width: 720, height: 560)
         window.isReleasedWhenClosed = false
         window.contentView = root
@@ -171,6 +240,7 @@ final class PiVaultApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNav
             guard let self = self else { return }
             self.busy = false
             self.backendReady = ok
+            self.pollActivity()
             self.status.isHidden = ok
             self.retry.isHidden = ok
             self.web.isHidden = !ok
@@ -195,7 +265,202 @@ final class PiVaultApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNav
             else { self.alert("Could not change startup preference", text) }
         }
     }
-    @objc private func checkUpdates() { NSWorkspace.shared.open(releases) }
+    private func makeStatusMenu() {
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        let menu = NSMenu(title: "Pi Vault")
+        menu.autoenablesItems = false
+        activityHeading = NSMenuItem(title: "Starting Pi Vault…", action: nil, keyEquivalent: "")
+        activityHeading.isEnabled = false
+        menu.addItem(activityHeading)
+        // Keep these items in place so refreshing does not close an open menu.
+        for _ in 0..<6 {
+            let line = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+            line.isEnabled = false
+            line.isHidden = true
+            menu.addItem(line)
+            activityLines.append(line)
+        }
+        menu.addItem(NSMenuItem.separator())
+        let show = menu.addItem(withTitle: "Open Pi Vault", action: #selector(showWindow), keyEquivalent: "")
+        show.target = self
+        updateHeading = NSMenuItem(title: "Version " + installedVersion, action: nil, keyEquivalent: "")
+        updateHeading.isEnabled = false
+        menu.addItem(updateHeading)
+        let check = menu.addItem(withTitle: "Check for Updates…", action: #selector(checkUpdates), keyEquivalent: "")
+        check.target = self
+        downloadMenuItem = menu.addItem(withTitle: "Download Update…", action: #selector(downloadUpdate), keyEquivalent: "")
+        downloadMenuItem.target = self
+        let auto = menu.addItem(withTitle: "Automatically check for updates", action: #selector(toggleAutoUpdates), keyEquivalent: "")
+        auto.target = self
+        auto.state = autoUpdates ? .on : .off
+        autoUpdateItems.append(auto)
+        menu.addItem(NSMenuItem.separator())
+        let stop = menu.addItem(withTitle: "Stop Backup Service and Quit…", action: #selector(stopAndQuit), keyEquivalent: "")
+        stop.target = self
+        statusItem.menu = menu
+        refreshUpdateMenu()
+        refreshActivityMenu()
+    }
+
+    private func setMenuIcon(_ symbol: String, _ title: String, _ tooltip: String) {
+        guard let b = statusItem?.button else { return }
+        let image = NSImage(systemSymbolName: symbol, accessibilityDescription: tooltip)
+        image?.isTemplate = true
+        b.image = image ?? NSImage(systemSymbolName: "externaldrive", accessibilityDescription: tooltip)
+        b.imagePosition = .imageLeading
+        b.title = b.image == nil ? "Pi Vault " + title : title
+        b.toolTip = tooltip
+        b.setAccessibilityLabel(tooltip)
+    }
+
+    private func refreshActivityMenu() {
+        guard statusItem != nil else { return }
+        var lines: [String] = []
+        if let a = latestActivity {
+            if a.stopping {
+                activityHeading.title = "Stopping backup service…"
+                setMenuIcon("pause.circle", "", "Pi Vault: stopping")
+            } else if !a.active.isEmpty {
+                let current = a.active.first(where: { $0.stage != "Queued" }) ?? a.active[0]
+                let queued = a.active.filter { $0.stage == "Queued" }.count
+                activityHeading.title = current.kind == "restore" ? "Restoring SD card" : "Backup activity"
+                let text = current.percent.map { "\($0)%" } ?? (current.stage == "Queued" ? "…" : "")
+                setMenuIcon("arrow.triangle.2.circlepath", text, "Pi Vault: " + current.description)
+                lines = a.active.prefix(4).map { $0.description }
+                if queued > 0 { lines.append("\(queued) queued") }
+                if a.overdue > 0 { lines.append("\(a.overdue) scheduled backup(s) due") }
+            } else if a.failed > 0 || a.restore_failed || a.overdue > 0 {
+                activityHeading.title = a.overdue > 0 ? "Scheduled backup due" : "Check backup history"
+                if a.overdue > 0 { lines.append("\(a.overdue) scheduled backup(s) waiting to run") }
+                if a.failed > 0 { lines.append("\(a.failed) Pi(s) last backup failed") }
+                if a.restore_failed { lines.append("Last SD card restore failed") }
+                setMenuIcon("exclamationmark.triangle", "", "Pi Vault: " + activityHeading.title)
+            } else {
+                activityHeading.title = "Idle — backups ready"
+                if availableUpdate != nil {
+                    setMenuIcon("arrow.down.circle", "", "Pi Vault: update available")
+                } else {
+                    setMenuIcon("externaldrive", "", "Pi Vault: idle")
+                }
+            }
+        } else {
+            activityHeading.title = busy ? "Starting / stopping…" : "Backup service unavailable"
+            setMenuIcon("exclamationmark.circle", "", "Pi Vault: " + activityHeading.title)
+        }
+        for (i, item) in activityLines.enumerated() {
+            item.isHidden = i >= lines.count
+            if i < lines.count { item.title = lines[i] }
+        }
+    }
+
+    private func pollActivity() {
+        guard !polling else { return }
+        polling = true
+        let request = URLRequest(url: activityURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 3)
+        statusSession.dataTask(with: request) { [weak self] data, response, _ in
+            let result: ActivityInfo?
+            if let data = data, data.count < 65536, let http = response as? HTTPURLResponse,
+               http.statusCode == 200, http.url == activityURL {
+                result = try? JSONDecoder().decode(ActivityInfo.self, from: data)
+            } else { result = nil }
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.polling = false
+                self.latestActivity = result
+                self.refreshActivityMenu()
+            }
+        }.resume()
+    }
+
+    @objc private func toggleAutoUpdates() {
+        defaults.set(!autoUpdates, forKey: "AutoCheckUpdates")
+        for item in autoUpdateItems { item.state = autoUpdates ? .on : .off }
+        if autoUpdates { maybeCheckUpdates() }
+    }
+
+    private func maybeCheckUpdates() {
+        guard autoUpdates, !updateBusy else { return }
+        let now = Date().timeIntervalSince1970
+        if defaults.string(forKey: "PiVaultLastCheckVersion") == installedVersion {
+            let last = defaults.double(forKey: "PiVaultLastCheckAttempt")
+            let succeeded = defaults.bool(forKey: "PiVaultLastCheckSucceeded")
+            if last > 0, now >= last, now - last < (succeeded ? 86400 : 3600) { return }
+        }
+        performUpdateCheck(manual: false)
+    }
+
+    @objc private func checkUpdates() { performUpdateCheck(manual: true) }
+
+    private func performUpdateCheck(manual: Bool) {
+        if manual { showUpdateResult = true }
+        guard !updateBusy else { return }
+        updateBusy = true
+        defaults.set(Date().timeIntervalSince1970, forKey: "PiVaultLastCheckAttempt")
+        defaults.set(installedVersion, forKey: "PiVaultLastCheckVersion")
+        defaults.set(false, forKey: "PiVaultLastCheckSucceeded")
+        refreshUpdateMenu()
+        run("check-updates") { [weak self] ok, text in
+            guard let self = self else { return }
+            self.updateBusy = false
+            let manualResult = self.showUpdateResult
+            self.showUpdateResult = false
+            if ok, let data = text.data(using: .utf8),
+               let info = try? JSONDecoder().decode(UpdateInfo.self, from: data),
+               info.current == self.installedVersion {
+                self.defaults.set(true, forKey: "PiVaultLastCheckSucceeded")
+                self.defaults.set(data, forKey: "PiVaultUpdateInfo")
+                self.availableUpdate = info.available ? info : nil
+                self.refreshUpdateMenu()
+                self.refreshActivityMenu()
+                if manualResult {
+                    if info.available { self.offerUpdate(info) }
+                    else { self.alert("You're up to date", "Installed: " + self.installedVersion + "\nLatest successful installer: " + info.latest) }
+                }
+            } else {
+                self.refreshUpdateMenu()
+                if manualResult {
+                    let a = NSAlert()
+                    a.messageText = "Could not check for updates"
+                    a.informativeText = text.isEmpty ? "GitHub is unavailable. Try again later." : String(text.prefix(500))
+                    a.addButton(withTitle: "Open Builds Page")
+                    a.addButton(withTitle: "Close")
+                    if a.runModal() == .alertFirstButtonReturn { NSWorkspace.shared.open(releases) }
+                }
+            }
+        }
+    }
+
+    private func refreshUpdateMenu() {
+        guard updateHeading != nil else { return }
+        updateHeading.title = updateBusy ? "Checking for updates…" :
+            (availableUpdate.map { "Update available: " + $0.latest } ?? "Version " + installedVersion)
+        downloadMenuItem.isHidden = availableUpdate == nil
+        if let update = availableUpdate { downloadMenuItem.title = "Download " + update.latest + "…" }
+    }
+
+    private func offerUpdate(_ info: UpdateInfo) {
+        let a = NSAlert()
+        a.messageText = "Pi Vault update available"
+        a.informativeText = "Installed: " + installedVersion + "\nAvailable: " + info.latest +
+            "\n\nDownload through GitHub, verify the DMG checksum, finish active jobs, then use Stop Backup Service and Quit before replacing the app. Your settings and images stay in place."
+        a.addButton(withTitle: "Download Update")
+        a.addButton(withTitle: "Later")
+        if a.runModal() == .alertFirstButtonReturn { openUpdate(info) }
+    }
+
+    @objc private func downloadUpdate() {
+        guard let info = availableUpdate else { checkUpdates(); return }
+        offerUpdate(info)
+    }
+
+    private func openUpdate(_ info: UpdateInfo) {
+        // Only the exact public repository's artifact URL can be opened.
+        guard let u = URL(string: info.download_url), u.scheme == "https", u.host == "github.com",
+              u.user == nil, u.password == nil, u.port == nil, u.query == nil, u.fragment == nil,
+              u.path.range(of: "^/knobby888/PiVault/actions/runs/[0-9]+/artifacts/[0-9]+$", options: .regularExpression) != nil
+        else { alert("Invalid download link", "Open the verified Beta builds page manually."); return }
+        NSWorkspace.shared.open(u)
+    }
     @objc private func connectPi() {
         guard backendReady, !busy else { return }
         run("connect") { ok, text in if !ok { self.alert("Unable to open Pi setup", text) } }

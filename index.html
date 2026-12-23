@@ -140,7 +140,7 @@
         <li>Click <strong>Add Raspberry Pi</strong> at the top of the page.</li>
         <li>Give the Pi a friendly name, such as Homebridge, Pi-hole or Zigbee2MQTT.</li>
         <li>Enter the same hostname/IP, SSH username and port used in the Connect script. No password is required here.</li>
-        <li>Leave daily automatic backup switched off for now. Choose <strong>Save Raspberry Pi</strong>.</li>
+        <li>Leave automatic backups switched off for now. Choose <strong>Save Raspberry Pi</strong>.</li>
         <li>On Overview, click <strong>Test connection</strong>. Check the detected disk and capacity match your Pi's expected storage.</li>
         <li>Click <strong>Back up now</strong>. Wait for both Imaging and Verifying to finish. A successful image appears in Backup history.</li>
         <li>Test a restore to a spare SD card before enabling automatic backups. Then repeat steps 1–4 for each other Pi.</li>
@@ -164,19 +164,19 @@
     </div>
 
     <div class="panel setup-panel">
-      <h2>5. Desktop shortcut and daily backups</h2>
+      <h2>5. Menu bar and automatic backups</h2>
       <ol>
-        <li>In Finder, right-click <strong>Start Pi Vault.command</strong> and choose <strong>Make Alias</strong>. Move the alias to your desktop and rename it Pi Vault. Keep the original application folder in its permanent location.</li>
-        <li>For automatic backups, use <strong>Edit</strong> on each Pi to enable a daily schedule and select a backup time and retention.</li>
-        <li>To run Pi Vault in the background, wait for current jobs to finish, stop the foreground app with Control-C in its Terminal, then open <strong>Install Background Service.command</strong> once.</li>
-        <li>Open <code>http://127.0.0.1:8765</code> any time to see the dashboard. The Mac must be awake and on the network when backups are due.</li>
+        <li>Open Pi Vault from Applications or add it to the Dock. Click the menu bar icon to reopen the dashboard.</li>
+        <li>For automatic backups, use <strong>Edit</strong> on each Pi, enable automatic backups and select daily, weekly or monthly, the day, time and retention. Missed runs catch up when Pi Vault can run; failures retry every 15 minutes.</li>
+        <li>In the Pi Vault menu, enable <strong>Start backups at login</strong> if you want scheduled backups and the menu bar icon to start automatically when you log in. To stop all jobs safely, use <strong>Stop Backup Service and Quit…</strong> after active jobs finish.</li>
+        <li>Keep Pi Vault running (you may close its window). The menu bar icon shows backup and restoration progress. The Mac must be awake and connected to run a backup; a missed schedule is caught up when the service is available.</li>
       </ol>
     </div>
 
     <div class="panel setup-panel"><h2>Backup location</h2><p>Images are stored locally on your Mac. Each registered Pi gets its own folder.</p><div class="path" id="storage-path">Loading…</div><p>Use Finder → Go → Go to Folder to open a path. Do not delete image sidecar JSON files if you want their backups listed here.</p></div>
     <div class="panel setup-panel"><h2>Restore a Pi</h2><p>Use the new <strong>Restore</strong> tab for guided card detection, authorization, writing and full read-back verification. The manual Raspberry Pi Imager method below remains available.</p><ol><li>Find the desired <code>.img.gz</code> and its <code>.json</code> sidecar in Backup history.</li><li>Decompress a copy of the image with <code>gzip -dc</code> in Terminal; allow room for the original disk size.</li><li>Open Raspberry Pi Imager, choose <strong>Use custom</strong> and select the decompressed <code>.img</code>.</li><li>Write it to a blank SD card at least as large in actual bytes as the original disk. Double-check the destination: writing erases it.</li><li>Try the recovered card on a spare Pi or with the original Pi disconnected to avoid duplicate identities.</li></ol><p>See the included README for exact commands, scheduled backup setup and limitations.</p></div>
   </section>
-  <footer>Pi Vault v2.0 beta 3 <span>•</span> No cloud services <span>•</span> Local SSH backups</footer>
+  <footer>Pi Vault v2.0 beta 4 <span>•</span> No cloud services <span>•</span> Local SSH backups</footer>
 </main>
 <div id="device-modal-backdrop" class="device-modal-backdrop" hidden></div>
 <dialog id="device-dialog" role="dialog" aria-modal="true" aria-labelledby="dialog-heading">
@@ -187,8 +187,14 @@
     <label>IP address or hostname<input name="host" required placeholder="192.168.0.100 or raspberrypi.local"></label>
     <div class="form-row"><label>SSH username<input name="user" required placeholder="pi"></label><label>SSH port<input name="port" type="number" min="1" max="65535" required value="22"></label></div>
     <div class="form-divider"></div>
-    <label class="switch-label"><input type="checkbox" name="enabled"><span><b>Daily automatic backup</b><small>Runs when your Mac is awake and Pi Vault is running.</small></span></label>
-    <div class="form-row"><label>Daily time<input name="time" type="time" value="02:00" required></label><label>Keep verified images<input name="keep" type="number" value="7" min="1" max="90" required></label></div>
+    <label class="switch-label"><input type="checkbox" name="enabled"><span><b>Automatic backups</b><small>Catch up missed schedules when your Mac and Pi are available.</small></span></label>
+    <div id="schedule-fields" class="schedule-fields">
+      <div class="form-row"><label>Frequency<select name="frequency"><option value="daily">Daily</option><option value="weekly">Weekly</option><option value="monthly">Monthly</option></select></label><label>Backup time<input name="time" type="time" value="02:00" required></label></div>
+      <label id="schedule-weekday" hidden>Day of the week<select name="weekday"><option value="0">Monday</option><option value="1">Tuesday</option><option value="2">Wednesday</option><option value="3">Thursday</option><option value="4">Friday</option><option value="5">Saturday</option><option value="6">Sunday</option></select></label>
+      <label id="schedule-monthday" hidden>Day of the month<input name="month_day" type="number" min="1" max="31" value="1" required><small>For shorter months, uses the last day.</small></label>
+      <p id="schedule-help" class="form-help">Uses your Mac's local time. If a run is missed, one catch-up backup runs when available; interrupted or failed runs are retried after 15 minutes.</p>
+    </div>
+    <label>Keep verified images<input name="keep" type="number" value="7" min="1" max="90" required></label>
     <p class="form-help">Older verified images are removed only after a new image completes successfully.</p>
     <div id="form-error" role="alert" hidden></div>
     <div class="form-actions"><button type="button" class="secondary" id="cancel-dialog">Cancel</button><button class="primary" type="submit">Save Raspberry Pi</button></div>

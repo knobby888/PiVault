@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Pi Vault: private, local Raspberry Pi image backup manager."""
 import argparse
+import calendar
 import contextlib
 import datetime as dt
 import fcntl
@@ -38,6 +39,77 @@ HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.-]{0,252}$")
 USER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]{0,62}$")
 TIME_RE = re.compile(r"^(?:[01]\d|2[0-3]):[0-5]\d$")
 ACTIVE = {"Queued", "Connecting", "Imaging", "Verifying", "Checking", "Finishing"}
+SCHEDULE_FREQUENCIES = {"daily", "weekly", "monthly"}
+RETRY_SECONDS = 15 * 60
+
+def local_now():
+    """Naive local wall time: schedules follow the Mac's calendar, including DST."""
+    return dt.datetime.now()
+
+def schedule_key(d):
+    return [bool(d.get("enabled")), d.get("frequency", "daily"), d.get("time", "02:00"),
+            d.get("weekday", 0) if d.get("frequency") == "weekly" else 0,
+            d.get("month_day", 1) if d.get("frequency") == "monthly" else 1]
+
+def next_occurrence(d, after, *, inclusive=False):
+    """First scheduled local wall-clock occurrence after a point in time.
+    On short months, days 29–31 fall on the final calendar day."""
+    after = after.replace(tzinfo=None)
+    t = dt.time.fromisoformat(d["time"])
+    freq = d.get("frequency", "daily")
+    day = after.date()
+    def allowed(candidate):
+        return candidate >= after if inclusive else candidate > after
+    if freq == "monthly":
+        y, m = day.year, day.month
+        while True:
+            daynum = min(d.get("month_day", 1), calendar.monthrange(y, m)[1])
+            candidate = dt.datetime.combine(dt.date(y, m, daynum), t)
+            if allowed(candidate):
+                return candidate
+            if m == 12:
+                y, m = y + 1, 1
+            else:
+                m += 1
+    elif freq == "weekly":
+        delta = (d.get("weekday", 0) - day.weekday()) % 7
+        candidate = dt.datetime.combine(day + dt.timedelta(days=delta), t)
+        return candidate if allowed(candidate) else candidate + dt.timedelta(days=7)
+    candidate = dt.datetime.combine(day, t)
+    return candidate if allowed(candidate) else candidate + dt.timedelta(days=1)
+
+def local_datetime(value):
+    """Read timestamps from verified sidecars in the current local timezone."""
+    parsed = dt.datetime.fromisoformat(value)
+    if parsed.tzinfo is not None:
+        return parsed.astimezone().replace(tzinfo=None)
+    return parsed
+
+def due_datetime(d):
+    value = d.get("schedule_due")
+    if not value:
+        return None
+    try:
+        return local_datetime(value)
+    except (ValueError, TypeError):
+        return None
+
+def set_due(d, value):
+    d["schedule_due"] = value.isoformat(timespec="seconds") if value else None
+    d.pop("schedule_retry_at", None)
+    d["schedule_key"] = schedule_key(d)
+
+def reset_schedule(d, current):
+    set_due(d, next_occurrence(d, current, inclusive=True) if d.get("enabled") else None)
+
+def schedule_status(d, current):
+    due = due_datetime(d) if d.get("enabled") else None
+    retry = d.get("schedule_retry_at", 0)
+    return {"next_due": due.isoformat(timespec="seconds") if due else None,
+            "overdue": bool(due and due <= current),
+            "retry_at": dt.datetime.fromtimestamp(retry).isoformat(timespec="seconds")
+                        if due and retry and retry > current.timestamp() else None}
+
 class Cancelled(Exception):
     pass
 
@@ -186,10 +258,21 @@ def validate_device(raw, old=None):
         raise ValueError("Port must be 1–65535 and retention 1–90.")
     schedule = str(raw.get("time", "02:00"))
     if not TIME_RE.fullmatch(schedule):
-        raise ValueError("Enter a valid daily backup time.")
+        raise ValueError("Enter a valid backup time.")
+    frequency = raw.get("frequency", (old or {}).get("frequency", "daily"))
+    if not isinstance(frequency, str) or frequency not in SCHEDULE_FREQUENCIES:
+        raise ValueError("Choose daily, weekly or monthly backups.")
+    try:
+        weekday = int(raw.get("weekday", (old or {}).get("weekday", 0)))
+        month_day = int(raw.get("month_day", (old or {}).get("month_day", 1)))
+    except (ValueError, TypeError):
+        raise ValueError("Invalid scheduled day.")
+    if not 0 <= weekday <= 6 or not 1 <= month_day <= 31:
+        raise ValueError("Choose a valid weekday or day of the month (1–31).")
     d = dict(old or {})
     d.update(name=name, host=host, user=user, port=port, keep=keep,
-             time=schedule, enabled=raw.get("enabled") is True)
+             time=schedule, enabled=raw.get("enabled") is True, frequency=frequency,
+             weekday=weekday, month_day=month_day)
     d.setdefault("id", uuid.uuid4().hex)
     d.setdefault("created", now())
     if old and any(d[k] != old[k] for k in ("host", "user", "port")):
@@ -217,9 +300,53 @@ class Manager:
         self.jobs = {}
         self.q = queue.Queue()
         self.restore = Restore(self)
+        self.migrate_schedules()
         if start:
             threading.Thread(target=self.worker, daemon=True).start()
             threading.Thread(target=self.scheduler, daemon=True).start()
+
+    def migrate_schedules(self):
+        """Preserve earlier daily schedules and catch up once, not once per missed day."""
+        current = local_now()
+        changed = False
+        for d in self.devices:
+            if "frequency" not in d:
+                d.update(frequency="daily", weekday=0, month_day=1)
+                changed = True
+            d.setdefault("weekday", 0)
+            d.setdefault("month_day", 1)
+            key = schedule_key(d)
+            if d.get("schedule_key") == key and (not d.get("enabled") or due_datetime(d)):
+                continue
+            if not d.get("enabled"):
+                set_due(d, None)
+            elif "schedule_key" in d:
+                # A legacy app may have edited the schedule after rollback.
+                reset_schedule(d, current)
+            else:
+                # Old versions recorded scheduled_date at *queue* time, not completion.
+                # Only a verified sidecar is evidence that a due backup was completed.
+                latest_due = dt.datetime.combine(current.date(), dt.time.fromisoformat(d["time"]))
+                if latest_due > current:
+                    latest_due -= dt.timedelta(days=1)
+                try:
+                    created = local_datetime(d.get("created", ""))
+                except (ValueError, TypeError):
+                    created = latest_due
+                latest = self.backups(d)
+                completed = None
+                if latest:
+                    try:
+                        completed = local_datetime(latest[0]["created"])
+                    except (ValueError, TypeError, KeyError):
+                        pass
+                if latest_due < created or (completed and completed >= latest_due):
+                    reset_schedule(d, current)
+                else:
+                    set_due(d, latest_due)
+            changed = True
+        if changed:
+            self.save()
 
     def save(self):
         atomic_json(self.config_path, self.devices)
@@ -288,7 +415,7 @@ class Manager:
             for d in self.devices:
                 backups = self.backups(d)
                 j = self.jobs.get(d["id"])
-                devices.append({**d, "backups": backups, "folder": str(self.folder(d)),
+                devices.append({**d, "schedule": schedule_status(d, local_now()), "backups": backups, "folder": str(self.folder(d)),
                                 "job": {k:v for k,v in j.items() if k != "stop"} if j else None})
             try:
                 self.check_storage()
@@ -311,6 +438,8 @@ class Manager:
                 raise ValueError("Connection details cannot change once images exist. Add a new Pi to preserve separate backup histories.")
             if any(x["id"] != d["id"] and (x["host"],x["user"],x["port"]) == (d["host"],d["user"],d["port"]) for x in self.devices):
                 raise ValueError("This SSH connection is already registered.")
+            if not old or schedule_key(old) != schedule_key(d) or (d["enabled"] and not due_datetime(d)):
+                reset_schedule(d, local_now())
             if old:
                 self.devices[self.devices.index(old)] = d
             else:
@@ -321,7 +450,7 @@ class Manager:
     def is_active(self, identity):
         return self.jobs.get(identity, {}).get("stage") in ACTIVE
 
-    def enqueue(self, identity, kind):
+    def enqueue(self, identity, kind, automatic=False):
         with self.lock:
             self.get(identity)
             if self.restore.busy():
@@ -329,9 +458,9 @@ class Manager:
             if self.is_active(identity):
                 raise ValueError("This Pi already has a job queued or running.")
             self.jobs[identity] = {"stage":"Queued", "kind":kind, "done":0, "total":0,
-                                   "speed":0, "message":"Waiting for the backup queue", "stop":threading.Event()}
+                                   "speed":0, "automatic":automatic, "message":"Waiting for the backup queue", "stop":threading.Event()}
             self.q.put(identity)
-            self.log(self.get(identity),"Queued",kind.capitalize()+" queued")
+            self.log(self.get(identity),"Queued",("Scheduled backup" if automatic else kind.capitalize())+" queued")
 
     def action(self, identity, kind):
         with self.lock:
@@ -351,11 +480,6 @@ class Manager:
             if kind not in ("backup", "test"):
                 raise ValueError("Unknown action")
             self.enqueue(identity,kind)
-            if kind == "backup" and d["enabled"]:
-                current = dt.datetime.now().astimezone()
-                if current.strftime("%H:%M") >= d["time"]:
-                    d["scheduled_date"] = current.date().isoformat()
-                    self.save()
 
     def update(self, identity, stage, done=0, total=0, speed=0, message=""):
         with self.lock:
@@ -435,19 +559,25 @@ class Manager:
             if warnings:
                 msg += " Retention warning: "+"; ".join(warnings)
             with self.lock:
-                self.get(identity)["last_result"] = {"stage":"Complete","at":now(),"message":msg}
+                saved = self.get(identity)
+                saved["last_result"] = {"stage":"Complete","at":now(),"message":msg}
+                self.finish_schedule(saved, "Complete", local_now())
                 self.save()
                 self.update(identity,"Complete",info["bytes"],info["bytes"],message=msg)
                 self.log(device,"Complete",msg)
         except Exception as e:
             stage = "Cancelled" if isinstance(e, Cancelled) else "Failed"
+            repeated_retry = False
             with self.lock:
                 if kind == "backup":
-                    self.get(identity)["last_result"] = {"stage":stage,"at":now(),"message":str(e)}
+                    saved = self.get(identity)
+                    repeated_retry = bool(job.get("automatic") and saved.get("schedule_retry_at"))
+                    saved["last_result"] = {"stage":stage,"at":now(),"message":str(e)}
+                    self.finish_schedule(saved, stage, local_now())
                     self.save()
                 self.update(identity,stage,message=str(e))
                 self.log(device,stage,str(e))
-            if kind == "backup" and stage == "Failed":
+            if kind == "backup" and stage == "Failed" and not repeated_retry:
                 self.notify_failure(device,str(e))
         finally:
             if tmp:
@@ -457,20 +587,46 @@ class Manager:
                 with contextlib.suppress(subprocess.TimeoutExpired):
                     caf.wait(timeout=5)
 
+    def finish_schedule(self, d, stage, current):
+        """Only a verified completion covers the due run; retry failures.
+        An explicit cancellation skips the due occurrence, not all future runs."""
+        due = due_datetime(d)
+        if not d.get("enabled") or not due or due > current:
+            return
+        if stage in ("Complete", "Cancelled"):
+            set_due(d, next_occurrence(d, current))
+            if stage == "Complete":
+                # Keep the old daily marker useful if the user rolls back.
+                d["scheduled_date"] = current.date().isoformat()
+        elif stage == "Failed":
+            d["schedule_retry_at"] = current.timestamp() + RETRY_SECONDS
+
     def scheduler_tick(self, current=None):
-        current = current or dt.datetime.now().astimezone()
-        today = current.date().isoformat()
+        current = (current or local_now()).replace(tzinfo=None)
         with self.lock:
             if self.restore.busy():
                 return
             for d in self.devices:
-                if not d["enabled"] or self.is_active(d["id"]) or d.get("scheduled_date") == today:
+                if not d["enabled"] or self.is_active(d["id"]):
                     continue
-                if current.strftime("%H:%M") < d["time"]:
+                due = due_datetime(d)
+                if not due or current < due or current.timestamp() < d.get("schedule_retry_at", 0):
                     continue
-                d["scheduled_date"] = today
-                self.save()
-                self.enqueue(d["id"],"backup")
+                # A crash after a verified sidecar was written but before schedule
+                # bookkeeping must not create another full image on restart.
+                latest = self.backups(d)
+                if latest:
+                    try:
+                        completed = local_datetime(latest[0]["created"])
+                    except (ValueError, TypeError, KeyError):
+                        completed = None
+                    if completed and due <= completed <= current:
+                        set_due(d, next_occurrence(d, completed))
+                        self.save()
+                        due = due_datetime(d)
+                        if due > current:
+                            continue
+                self.enqueue(d["id"], "backup", automatic=True)
 
     def scheduler(self):
         while True:
