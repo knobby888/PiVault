@@ -1,4 +1,10 @@
-# Pi Vault 1.2.1
+# Pi Vault 2.0.0-beta.1 — native Mac app
+
+**Development beta.** The stable v1.2.1 remains available on main and in Releases. See [Mac app installation, build and rollback instructions](MAC_APP.md). New native AppKit/WebKit window, bundled Python, and local background service; the original backup and restore engine is unchanged.
+
+---
+
+## Original Pi Vault 1.2.1 documentation (legacy launcher)
 
 A private, local Raspberry Pi backup manager for macOS. It creates compressed full-disk images over SSH while your Pi is running. The Mac performs compression and verification. No accounts, cloud services, Python packages, subscriptions or port forwarding are needed.
 

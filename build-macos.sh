@@ -1,0 +1,60 @@
+#!/bin/bash
+# Build a native, self-contained Mac application on a Mac or GitHub macOS runner.
+set -euo pipefail
+cd "$(dirname "$0")"
+[[ "$(uname -s)" == Darwin ]] || { echo "A macOS Mac or runner is required."; exit 1; }
+command -v swiftc >/dev/null || { echo "Install Xcode Command Line Tools: xcode-select --install"; exit 1; }
+arch="$(uname -m)"
+case "$arch" in
+ arm64) triple=aarch64; digest=a18cc33862b53bd54a148c710def5375c1b47470cccedf817a19c2d211764584 ;;
+ x86_64) triple=x86_64; digest=869e0b30959beccc616ce14907439f4d0b3170c5830a2362dade07f07b0ed3b8 ;;
+ *) echo "Unsupported Mac architecture."; exit 1 ;;
+esac
+version=2.0.0-beta.1
+pyver=3.12.15
+date=20261021
+archive="cpython-${pyver}+${date}-${triple}-apple-darwin-install_only.tar.gz"
+temp="$(mktemp -d)"
+trap 'rm -rf "$temp"' EXIT
+/usr/bin/curl --fail --location --retry 2 --proto '=https' --tlsv1.2 \
+  "https://github.com/astral-sh/python-build-standalone/releases/download/$date/$archive" -o "$temp/python.tar.gz"
+printf '%s  %s\n' "$digest" "$temp/python.tar.gz" | /usr/bin/shasum -a 256 -c -
+# The source and checksum are pinned to the published Astral release.
+mkdir -p "$temp/staging/Pi Vault.app/Contents/"{MacOS,Resources/Engine}
+bundle="$temp/staging/Pi Vault.app"
+resources="$bundle/Contents/Resources"
+tar -xzf "$temp/python.tar.gz" -C "$resources"
+py="$resources/python/bin/python3"
+test -x "$py"
+"$py" -I -c 'import sys; assert sys.version_info[:3] == (3, 12, 15); print(sys.version)'
+for f in app.py restore.py app.js index.html styles.css pi-setup.sh "Connect a Raspberry Pi.command" README.md native_backend.py native_service.py MAC_APP.md; do
+  cp "$f" "$resources/Engine/"
+done
+chmod +x "$resources/Engine/"*.command "$resources/Engine/pi-setup.sh"
+cp Info.plist "$bundle/Contents/Info.plist"
+/usr/bin/plutil -lint "$bundle/Contents/Info.plist"
+# Icon is built locally with AppKit; no online image dependency.
+swiftc -target "$arch-apple-macos12.0" -framework AppKit MakeIcon.swift -o "$temp/make-icon"
+"$temp/make-icon" "$temp/AppIcon.iconset"
+/usr/bin/iconutil -c icns "$temp/AppIcon.iconset" -o "$resources/AppIcon.icns"
+swiftc -O -target "$arch-apple-macos12.0" -framework AppKit -framework WebKit PiVaultMac.swift -o "$bundle/Contents/MacOS/PiVault"
+# Test the exact bundled runtime before sealing it.
+PYTHONDONTWRITEBYTECODE=1 "$py" -m unittest -v test_app test_restore test_native
+"$py" -I -m compileall -q "$resources/python/lib/python3.12"
+# Ad-hoc signing is free: it is NOT Developer ID or notarization.
+while IFS= read -r -d '' f; do
+  if /usr/bin/file -b "$f" | grep -q 'Mach-O'; then
+    /usr/bin/codesign --force --sign - "$f"
+  fi
+done < <(find "$resources/python" -type f -print0)
+/usr/bin/codesign --force --sign - "$bundle"
+/usr/bin/codesign --verify --strict "$bundle"
+"$bundle/Contents/MacOS/PiVault" --self-test
+ln -s /Applications "$temp/staging/Applications"
+mkdir -p dist
+out="$PWD/dist/PiVault-${version}-${arch}.dmg"
+if [[ -e "$out" ]]; then echo "Remove or move existing $out first."; exit 1; fi
+/usr/bin/hdiutil create -volname "Pi Vault 2.0 Beta" -srcfolder "$temp/staging" -format UDZO "$out"
+/usr/bin/hdiutil verify "$out"
+(cd dist; /usr/bin/shasum -a 256 "$(basename "$out")" > "$(basename "$out").sha256")
+echo "Built: $out"
