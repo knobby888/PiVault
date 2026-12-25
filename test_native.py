@@ -32,18 +32,86 @@ class NativeTests(unittest.TestCase):
         self.thread.join()
         self.tmp.cleanup()
 
-    def request(self, path, token=None, origin=None):
+    def request(self, path, token=None, origin=None, body=None):
         headers = {}
         data = None
         if token is not None:
             headers = {"Origin": origin or self.url, "X-Pi-Vault-Token": token,
                        "Content-Type": "application/json"}
-            data = b"{}"
+            data = json.dumps({} if body is None else body).encode()
         try:
             with urllib.request.urlopen(urllib.request.Request(self.url + path, data=data, headers=headers), timeout=3) as r:
                 return r.status, json.load(r)
         except urllib.error.HTTPError as exc:
             return exc.code, json.load(exc)
+
+    def reveal_device(self, name, host):
+        return self.manager.upsert({"name": name, "host": host, "user": "pi", "enabled": False})
+
+    def add_image(self, device, filename, verified=True):
+        folder = self.manager.folder(device)
+        folder.mkdir(exist_ok=True)
+        path = folder / filename
+        path.write_bytes(b"test image")
+        path.with_name(filename + ".json").write_text(json.dumps({
+            "device_id": device["id"], "file": filename,
+            "verified": verified, "compressed_bytes": path.stat().st_size,
+        }))
+        return path
+
+    def test_reveal_latest_verified_for_requested_pi(self):
+        d = self.reveal_device("Homebridge", "pi.local")
+        other = self.reveal_device("Other Pi", "other.local")
+        self.add_image(d, "20260101T123456123456Z-12345678.img.gz")
+        latest = self.add_image(d, "Homebridge_2026-01-02_12-34-56-123456Z-12345678.img.gz")
+        self.add_image(d, "Homebridge_2026-01-03_12-34-56-123456Z-12345678.img.gz", False)
+        self.add_image(other, "Other_2026-01-04_12-34-56-123456Z-12345678.img.gz")
+        (latest.parent / "Abandoned.img.gz.partial").write_bytes(b"partial")
+        with patch.object(n.sys, "platform", "darwin"), patch.object(n.subprocess, "run") as launch:
+            code, result = self.request("/api/native/reveal", "test-token", body={"id": d["id"]})
+            self.assertEqual(code, 200)
+            self.assertEqual(result["file"], latest.name)
+            launch.assert_called_once_with(["/usr/bin/open", "-R", str(latest.resolve())],
+                                           check=True, capture_output=True, timeout=5)
+
+    def test_reveal_empty_or_removed_image_never_opens_finder(self):
+        d = self.reveal_device("Pi", "pi.local")
+        with patch.object(n.sys, "platform", "darwin"), patch.object(n.subprocess, "run") as launch:
+            self.assertEqual(self.request("/api/native/reveal", "test-token", body={"id": d["id"]})[0], 400)
+            image = self.add_image(d, "Pi_2026-01-02_12-34-56-123456Z-12345678.img.gz")
+            image.unlink()
+            self.assertEqual(self.request("/api/native/reveal", "test-token", body={"id": d["id"]})[0], 400)
+            launch.assert_not_called()
+
+    def test_reveal_authentication_and_path_rejection(self):
+        d = self.reveal_device("Pi", "pi.local")
+        with patch.object(n.sys, "platform", "darwin"), patch.object(n.subprocess, "run") as launch:
+            req = {"id": d["id"]}
+            self.assertEqual(self.request("/api/native/reveal", "wrong", body=req)[0], 403)
+            self.assertEqual(self.request("/api/native/reveal", "test-token", "https://evil.invalid", req)[0], 403)
+            for raw in ({"id": "../etc"}, {"id": d["id"], "path": "/etc/passwd"}, {"id": "a"*32}, []):
+                self.assertEqual(self.request("/api/native/reveal", "test-token", body=raw)[0], 400)
+            launch.assert_not_called()
+
+    def test_reveal_rejects_symlink_device_folder(self):
+        d = self.reveal_device("Pi", "pi.local")
+        outside = Path(self.tmp.name) / "outside"
+        outside.mkdir()
+        self.manager.folder(d).symlink_to(outside, target_is_directory=True)
+        with patch.object(n.sys, "platform", "darwin"), patch.object(n.subprocess, "run") as launch:
+            self.assertEqual(self.request("/api/native/reveal", "test-token", body={"id": d["id"]})[0], 400)
+            launch.assert_not_called()
+
+    def test_reveal_failure_and_non_mac(self):
+        d = self.reveal_device("Pi", "pi.local")
+        self.add_image(d, "Pi_2026-01-02_12-34-56-123456Z-12345678.img.gz")
+        with patch.object(n.sys, "platform", "linux"), patch.object(n.subprocess, "run") as launch:
+            self.assertEqual(self.request("/api/native/reveal", "test-token", body={"id": d["id"]})[0], 400)
+            launch.assert_not_called()
+        with patch.object(n.sys, "platform", "darwin"), patch.object(n.subprocess, "run", side_effect=OSError("Finder unavailable")):
+            code, result = self.request("/api/native/reveal", "test-token", body={"id": d["id"]})
+            self.assertEqual(code, 409)
+            self.assertIn("Finder could not reveal", result["error"])
 
     def test_native_ping_and_legacy_dashboard(self):
         code, data = self.request("/api/native/ping")

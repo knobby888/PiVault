@@ -1,17 +1,47 @@
 """Native app adapter: reuses the original backup and restore implementation."""
 import fcntl
 import http.server
+import json
 import os
 import secrets
+import subprocess
+import sys
 import threading
 from pathlib import Path
 import app
 
-VERSION = "2.0.0-beta.6"
+VERSION = "2.0.0-beta.7"
 
 
 class NativeManager(app.Manager):
     stopping = False
+
+    def reveal_latest(self, identity):
+        """Reveal a catalogue-verified backup, not a caller-supplied path."""
+        if sys.platform != "darwin":
+            raise ValueError("Show Backup in Finder is available on macOS only.")
+        if not isinstance(identity, str) or not app.ID_RE.fullmatch(identity):
+            raise ValueError("Invalid Raspberry Pi ID.")
+        self.check_storage()
+        device = self.get(identity)
+        folder = self.folder(device)
+        if folder.is_symlink() or folder.resolve().parent != self.backup_dir.resolve():
+            raise ValueError("Backup folder is not a trusted device folder.")
+        backups = self.backups(device)
+        if not backups:
+            raise ValueError("No verified backup found for this Raspberry Pi.")
+        image = folder / backups[0]["file"]
+        if image.is_symlink() or not image.is_file():
+            raise ValueError("Backup is no longer available. Refresh and try again.")
+        # The user-level launch agent belongs to the logged-in GUI session.
+        # Pass an absolute path as a separate argument; never open the image
+        # itself, invoke a shell, or request administrator privileges.
+        try:
+            subprocess.run(["/usr/bin/open", "-R", str(image.resolve(strict=True))],
+                           check=True, capture_output=True, timeout=5)
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise RuntimeError("Finder could not reveal this backup. Check that the backup drive is connected.") from exc
+        return image.name
 
     def activity(self):
         """Small, local status response for the macOS menu bar (no image scans)."""
@@ -82,6 +112,26 @@ class NativeHandler(app.Handler):
                 return
             if m.stopping:
                 self.respond(503, {"error": "Pi Vault is stopping."})
+                return
+            if self.path == "/api/native/reveal":
+                if (not self.trusted() or
+                    self.headers.get("Origin") != "http://" + self.headers.get("Host", "") or
+                    not secrets.compare_digest(self.headers.get("X-Pi-Vault-Token", ""), self.server.token)):
+                    self.respond(403, {"error": "Request blocked"})
+                    return
+                try:
+                    length = int(self.headers.get("Content-Length", "0"))
+                    if not 0 < length <= 1024 or self.headers.get_content_type() != "application/json":
+                        raise ValueError("Invalid request")
+                    raw = json.loads(self.rfile.read(length))
+                    if not isinstance(raw, dict) or set(raw) != {"id"}:
+                        raise ValueError("Invalid request")
+                    filename = m.reveal_latest(raw["id"])
+                    self.respond(200, {"ok": True, "file": filename})
+                except (ValueError, KeyError, TypeError) as exc:
+                    self.respond(400, {"error": str(exc)})
+                except (OSError, RuntimeError) as exc:
+                    self.respond(409, {"error": str(exc)})
                 return
             # Serialize mutations against a graceful shutdown, including restore
             # preparation. The original manager's RLock is reentrant.

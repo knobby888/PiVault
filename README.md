@@ -8,7 +8,7 @@ Pi Vault is a local-only macOS backup manager. It streams full-disk images over 
 
 | | Current Mac app |
 |---|---|
-| Version | **2.0.0 Beta 6** |
+| Version | **2.0.0 Beta 7** |
 | Mac | Intel (x86_64) |
 | macOS | Big Sur 11.0 or newer, including 11.7.11 |
 | Installer | Drag-and-drop DMG inside a ZIP |
@@ -17,7 +17,7 @@ Pi Vault is a local-only macOS backup manager. It streams full-disk images over 
 
 **[Download the latest successful Pi Vault Intel Mac build](https://github.com/knobby888/PiVault/actions/workflows/mac-beta.yml)**
 
-Sign in to GitHub, choose the latest successful build of Beta 6 or newer, scroll down to **Artifacts**, and select **PiVault-Mac-beta-x86_64**. The ZIP contains the versioned DMG and its SHA-256 checksum. The [previous Beta 5 installer](https://github.com/knobby888/PiVault/actions/runs/51744293473/artifacts/17832755667) supports named backups, but does not contain the improved cancellation handling. Do not install an unfinished or failed build.
+Sign in to GitHub, choose the latest successful build of Beta 7 or newer, scroll down to **Artifacts**, and select **PiVault-Mac-beta-x86_64**. The ZIP contains the versioned DMG and its SHA-256 checksum. The [previous Beta 6 installer](https://github.com/knobby888/PiVault/actions/runs/51744955276/artifacts/17832516992) remains available as a fallback. Do not install an unfinished or failed build.
 
 For future versions, see [Mac app builds](https://github.com/knobby888/PiVault/actions/workflows/mac-beta.yml). Choose a successful build on the `mac-app-beta` branch and download its Intel artifact. GitHub Actions artifacts have a retention period and can expire. Apple Silicon is not currently built automatically.
 
@@ -29,7 +29,7 @@ The native app is ad-hoc signed, not Apple Developer ID signed or notarized. No 
 2. Stop the old version:
    - For the v2 beta, choose **Pi Vault → Stop Backup Service and Quit…**. Keep your start-at-login preference if you want it to remain enabled.
    - For v1.2.1, double-click **Remove Background Service.command** if you installed its background service. Otherwise press Control-C in the old dashboard's Terminal window after jobs finish.
-3. Unzip the downloaded ZIP, then double-click the `PiVault-2.0.0-beta.6-x86_64.dmg` file.
+3. Unzip the downloaded ZIP, then double-click the `PiVault-2.0.0-beta.7-x86_64.dmg` file.
 4. Drag **Pi Vault.app** into **Applications**. If upgrading, replace the existing Pi Vault app. Eject the disk image.
 5. Open Pi Vault from Applications; optionally drag its icon to your Dock for easy access.
 6. If macOS reports an unidentified developer, first verify the download. On Big Sur, the per-app approval is in **System Preferences → Security & Privacy → General → Open Anyway**, if offered. Do not disable Gatekeeper or SIP. Do not open software that macOS identifies as malicious.
@@ -64,6 +64,7 @@ The setup installs a dedicated restricted SSH key, two root-owned backup helpers
 
 - **Back up now** starts the selected Pi's backup. **Back up all** queues the configured Pis in turn.
 - Watch the progress through imaging and verification. Wait until both stages succeed.
+- On each Overview device tile, **Show Backup in Finder** highlights the latest verified image on your Mac; it is disabled when the Pi has no verified image. This is read-only.
 - **Backup history** and **Restore** show the original Pi name, date, exact filename, compressed and original disk sizes, and creation verification status. Restore can filter by Pi; no image is selected automatically.
 - New backups use readable filenames such as `Homebridge_2026-12-25_03-00-00-123456Z-a1b2c3d4.img.gz` (UTC timestamp and unique suffix). Earlier timestamp-only files are recognised using their existing metadata; they are not renamed or rewritten. Keep image and JSON sidecar together.
 - Retention keeps the configured number of most recent verified images per Pi, regardless of filename format. Older images and their JSON sidecars are removed only after a new successful verified backup. No saved retention settings change on upgrade.
@@ -119,7 +120,7 @@ Backups contain the entire Pi disk, including credentials and databases; they ar
 
 ## Troubleshooting
 
-- **The app requires macOS 12:** you have the older Beta 1 installer. Download Beta 6 or later above, which targets macOS 11.
+- **The app requires macOS 12:** you have the older Beta 1 installer. Download Beta 7 or later above, which targets macOS 11.
 - **Pi Vault cannot start / port 8765 busy:** finish current jobs and stop the old Pi Vault service before launching the new app. Do not force-stop during a restore.
 - **SSH connection failed:** check the IP, username, port, SSH service and VLAN/firewall configuration. Re-run the Pi setup menu if needed.
 - **SSH host key changed:** verify the Pi's actual fingerprint over a trusted path before updating the Mac's known-hosts entry. Never disable strict host verification.
@@ -130,7 +131,7 @@ Backups contain the entire Pi disk, including credentials and databases; they ar
 
 Live full-disk backups are **not atomic filesystem snapshots**. SHA-256 verifies the captured bytes, not that databases or filesystems were consistent while the Pi was running. Retain application-specific exports (for example, Homebridge, Pi-hole and Docker database backups) as well. Always test a spare SD card before relying on a backup for disaster recovery.
 
-Beta 6 includes readable backup names, mixed-format retention, interrupted-backup cleanup, a clear restore catalogue and responsive cancellation. All 80 automated tests cover existing and new behavior. The Intel installer build checks Mach-O deployment targets, bundled runtime, DMG and checksum. Actual native app behaviour on Big Sur hardware still needs to be validated. The image format and protected SD-card writer remain compatible; SSH cancellation is now responsive.
+Beta 7 adds Show Backup in Finder to the Beta 6 overview; backup, restore, retention and cancellation routines are unchanged. Automated tests cover the Finder request and existing behaviour. The Intel installer build checks Mach-O deployment targets, bundled runtime, DMG and checksum. Actual native app behaviour on Big Sur hardware still needs to be validated. The image format and protected SD-card writer remain compatible; SSH cancellation is now responsive.
 
 ## Source, legacy version and rollback
 

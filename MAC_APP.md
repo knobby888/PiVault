@@ -1,4 +1,4 @@
-# Pi Vault 2.0 beta 6 — macOS application
+# Pi Vault 2.0 beta 7 — macOS application
 
 **Keep v1.2.1 as your tested recovery option.** The image format and raw-card writer are unchanged; SSH cancellation is improved. The native interface and bundled Python require real Mac
 testing, especially SD-card permissions. Do not erase an original Pi card.
@@ -66,3 +66,5 @@ Live backup images are not atomic filesystem snapshots. A checksum verifies the
 transfer, not that active application data is consistent. Always test a spare
 card and keep application-aware backups. The beta's native launch and real Mac
 permissions must be validated on Mac hardware before treating it as stable.
+
+In Beta 7, **Show Backup in Finder** on each Overview tile highlights the latest verified image. If no verified image exists, the button is disabled. The user-level macOS service reveals only registered, catalogue-verified files, never caller-supplied paths.

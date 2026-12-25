@@ -52,6 +52,12 @@ function date(s){if(!s)return "Never";const d=new Date(s);return isNaN(d)?"Unkno
 function notice(message,good=false){clearTimeout(alertTimer);$("alert").textContent=message;$("alert").className=good?"success":"";$("alert").hidden=false;alertTimer=setTimeout(()=>{$("alert").hidden=true;},7000);}
 async function api(path,body){const r=await fetch(path,{method:"POST",headers:{"Content-Type":"application/json","X-Pi-Vault-Token":state.token},body:JSON.stringify(body)});const data=await r.json();if(!r.ok)throw new Error(data.error||"Request failed");return data;}
 async function action(d,kind){try{await api("/api/action",{id:d.id,action:kind});await refresh();}catch(e){notice(e.message);}}
+async function revealBackup(d){
+ try{
+   const result=await api("/api/native/reveal",{id:d.id});
+   notice("Shown in Finder: "+result.file,true);
+ }catch(e){notice(e.message);await refresh();}
+}
 async function cancelBackup(d){
  if(cancelPending.has(d.id))return;
  cancelPending.add(d.id);render();
@@ -102,7 +108,7 @@ function renderDevice(d){
  const j=d.job,busy=active.has(j?.stage),latest=d.backups[0],card=element("article","device");
  const cancelling=busy&&(j.cancel_requested||cancelPending.has(d.id)),finishing=j?.stage==="Finishing";
  card.dataset.deviceId=d.id;
- card.dataset.controlsKey=JSON.stringify([busy,!!cancelling,finishing,restoreActive(),busy?null:[d.name,d.host,d.user,d.port,d.keep,d.time,d.frequency,d.weekday,d.month_day,d.enabled]]);
+ card.dataset.controlsKey=JSON.stringify([busy,!!cancelling,finishing,restoreActive(),!!latest,busy?null:[d.name,d.host,d.user,d.port,d.keep,d.time,d.frequency,d.weekday,d.month_day,d.enabled]]);
  const top=element("div","device-top");
  const pi=element("div","pi-icon","▣");pi.setAttribute("aria-hidden","true");
  const title=element("div","device-title");title.append(element("h3","",d.name),element("small","",d.user+"@"+d.host+":"+d.port));
@@ -124,7 +130,7 @@ function renderDevice(d){
  job.append(element("p","",j.speed>0?size(j.speed)+"/s"+(eta!==null?" · ~"+eta+" min remaining":""):"Preparing…"));
  }else job.append(element("p","",j?.message||d.last_result?.message||"Run Test connection to confirm SSH access."));
  card.append(job);
- const controls=element("div","actions");controls.append(button("Back up now","primary",()=>action(d,"backup"),busy||restoreActive()),button("Test connection","secondary",()=>action(d,"test"),busy||restoreActive()));
+ const controls=element("div","actions");controls.append(button("Back up now","primary",()=>action(d,"backup"),busy||restoreActive()),button("Test connection","secondary",()=>action(d,"test"),busy||restoreActive()),button("Show Backup in Finder","secondary",()=>revealBackup(d),!latest));
  if(busy)controls.append(button(cancelling?"Cancelling…":finishing?"Finishing…":"Cancel","danger",()=>cancelBackup(d),cancelling||finishing));
  else {controls.append(element("div","spacer"),button("Edit","secondary",()=>openForm(d)),button("Remove","secondary",()=>{if(confirm("Remove "+d.name+" from Pi Vault? Its existing images will remain on disk in "+d.folder))action(d,"remove");}));}
  card.append(controls);return card;
