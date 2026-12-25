@@ -48,6 +48,82 @@ class Tests(unittest.TestCase):
         b=backups[0]
         self.assertEqual(b["sha256_uncompressed"],hashlib.sha256(DATA).hexdigest())
         self.assertEqual(gzip.decompress((self.m.folder(self.d)/b["file"]).read_bytes()),DATA)
+    def test_readable_filename_and_dates(self):
+        stamp = dt.datetime(2026, 12, 25, 3, 0, 0, 123456, tzinfo=dt.timezone.utc)
+        for label, prefix in [("Homebridge", "Homebridge"), ("Pi-hole upstairs", "Pi-hole-upstairs"),
+                              ("../Pí / ♡", "Pi"), ("你好", "Raspberry-Pi"), ("a"*80, "a"*60)]:
+            name = app.backup_filename(label, stamp)
+            self.assertTrue(name.startswith(prefix + "_2026-12-25_03-00-00-123456Z-"))
+            self.assertEqual(app.backup_file_time(name), stamp)
+            self.assertNotIn("/", name)
+            self.assertNotEqual(name, app.backup_filename(label, stamp))
+        self.assertEqual(app.backup_file_time("20261225T030000123456Z-deadbeef.img.gz"), stamp)
+        with self.assertRaises(ValueError):
+            app.backup_file_time("../20261225T030000123456Z-deadbeef.img.gz")
+        self.assertEqual(self.runjob(), "Complete")
+        image = self.m.backups(self.d)[0]
+        self.assertTrue(image["file"].startswith("Homebridge_"))
+        self.assertEqual(image["device_name"], "Homebridge")
+
+    def add_fixture(self, filename, name="Old Name", verified=True):
+        folder = self.m.folder(self.d)
+        folder.mkdir(exist_ok=True)
+        path = folder / filename
+        path.write_bytes(gzip.compress(DATA))
+        meta = {"file": filename, "device_id": self.i, "device_name": name,
+                "verified": verified, "raw_bytes": len(DATA),
+                "compressed_bytes": path.stat().st_size,
+                "sha256_uncompressed": hashlib.sha256(DATA).hexdigest(),
+                "created": app.backup_file_time(filename).isoformat()}
+        sidecar = path.with_name(path.name+".json")
+        sidecar.write_text(json.dumps(meta))
+        return path, sidecar
+
+    def test_mixed_formats_sort_and_retention(self):
+        legacy, sidecar = self.add_fixture("20260102T030000123456Z-12345678.img.gz")
+        old, old_json = self.add_fixture("Zebra_2026-01-01_03-00-00-123456Z-12345678.img.gz")
+        new, _ = self.add_fixture("Alpha_2026-01-03_03-00-00-123456Z-12345678.img.gz")
+        bad, _ = self.add_fixture("Invalid_2026-01-04_03-00-00-123456Z-12345678.img.gz", verified=False)
+        old_content, old_meta = legacy.read_bytes(), sidecar.read_bytes()
+        self.assertEqual([x["file"] for x in self.m.backups(self.d)], [new.name,legacy.name,old.name])
+        self.assertEqual(self.m.backups(self.d)[1]["device_name"],"Old Name")
+        # Reloading and listing must never rename or rewrite legacy data.
+        self.m = app.Manager(self.m.state_dir,self.m.backup_dir,start=False)
+        self.assertEqual(legacy.read_bytes(),old_content)
+        self.assertEqual(sidecar.read_bytes(),old_meta)
+        self.assertEqual(self.m.prune(self.d),[])
+        self.assertFalse(old.exists())
+        self.assertFalse(old_json.exists())
+        self.assertTrue(new.exists() and legacy.exists() and bad.exists())
+
+    def test_interrupted_cleanup_preserves_finished_and_unrelated_files(self):
+        good, sidecar = self.add_fixture("20260102T030000123456Z-12345678.img.gz")
+        folder = good.parent
+        old_partial=folder/"20260103T030000123456Z-12345678.img.gz.partial"
+        new_partial=folder/"Homebridge_2026-01-04_03-00-00-123456Z-12345678.img.gz.partial"
+        arbitrary=folder/"unrelated.img.gz.partial"
+        orphan=folder/"Homebridge_2026-01-05_03-00-00-123456Z-12345678.img.gz"
+        matching=folder/(good.name+".partial")
+        for path in (old_partial,new_partial,arbitrary,orphan,matching):
+            path.write_bytes(b"partial")
+        link=folder/"20260106T030000123456Z-12345678.img.gz.partial"
+        link.symlink_to(good)
+        self.m.cleanup_interrupted_backups()
+        self.assertFalse(old_partial.exists() or new_partial.exists())
+        for path in (good,sidecar,arbitrary,orphan,matching,link):
+            self.assertTrue(path.exists())
+        self.assertEqual([b["file"] for b in self.m.backups(self.d)],[good.name])
+        self.assertEqual(sum(e["stage"]=="Interrupted" for e in self.m.events),2)
+
+    def test_verification_failure_never_prunes_existing_images(self):
+        self.assertEqual(self.runjob(),"Complete")
+        self.assertEqual(self.runjob(),"Complete")
+        names=[b["file"] for b in self.m.backups(self.d)]
+        with mock.patch.object(app,"verify_image",side_effect=RuntimeError("Verification failed")):
+            self.assertEqual(self.runjob(),"Failed")
+        self.assertEqual([b["file"] for b in self.m.backups(self.d)],names)
+        self.assertEqual(list(self.m.folder(self.d).glob("*.partial")),[])
+
     def test_retention_and_failed_preservation(self):
         for _ in range(3):
             self.assertEqual(self.runjob(),"Complete")

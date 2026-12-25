@@ -320,7 +320,10 @@ class Restore:
             atomic(self.request,req)
             atomic(self.status_file,{"job":req["job"],"stage":"Awaiting authorization","done":0,
                 "total":req["bytes"],"speed":0,"message":"Opening Mac Terminal automatically for administrator approval.",
-                "target":disk["id"],"name":disk["name"]})
+                "target":disk["id"],"name":disk["name"],
+                "source_name":meta.get("device_name") or device["name"],
+                "source_file":meta["file"],
+                "source_created":meta.get("created") or meta.get("started_at")})
         # Release the lock before launching Terminal: the authorized client
         # must acquire this same lock. The pending request reserves the job.
         try:

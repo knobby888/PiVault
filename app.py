@@ -22,6 +22,7 @@ import sys
 import threading
 import time
 import uuid
+import unicodedata
 import webbrowser
 from restore import Restore
 
@@ -34,13 +35,36 @@ GIB = 1024**3
 BUFFER = 1024**2
 MIN_FREE = GIB
 ID_RE = re.compile(r"^[0-9a-f]{32}$")
-STAMP_RE = re.compile(r"^\d{8}T\d{12}Z-[0-9a-f]{8}\.img\.gz$")
+# Keep the original timestamp-only names readable by the catalogue.
+# The named format accepts only a safe, bounded filename prefix, never paths.
+STAMP_RE = re.compile(
+    r"(?:(?P<legacy>[0-9]{8}T[0-9]{12})|"
+    r"[A-Za-z0-9][A-Za-z0-9-]{0,59}_(?P<named>[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{2}-[0-9]{2}-[0-9]{2}-[0-9]{6}))"
+    r"Z-(?P<token>[0-9a-f]{8})\.img\.gz\Z"
+)
 HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.-]{0,252}$")
 USER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]{0,62}$")
 TIME_RE = re.compile(r"^(?:[01]\d|2[0-3]):[0-5]\d$")
 ACTIVE = {"Queued", "Connecting", "Imaging", "Verifying", "Checking", "Finishing"}
 SCHEDULE_FREQUENCIES = {"daily", "weekly", "monthly"}
 RETRY_SECONDS = 15 * 60
+
+def backup_filename(device_name, timestamp=None):
+    """Use a readable, filesystem-safe name; keep UTC and a unique suffix."""
+    ascii_name = unicodedata.normalize("NFKD", device_name).encode("ascii", "ignore").decode("ascii")
+    slug = re.sub(r"[^A-Za-z0-9]+", "-", ascii_name).strip("-")[:60].rstrip("-") or "Raspberry-Pi"
+    stamp = (timestamp or dt.datetime.now(dt.timezone.utc)).astimezone(dt.timezone.utc)
+    return slug + "_" + stamp.strftime("%Y-%m-%d_%H-%M-%S-%fZ") + "-" + uuid.uuid4().hex[:8] + ".img.gz"
+
+
+def backup_file_time(filename):
+    """Chronological key for both formats; never sort by device-name prefix."""
+    match = STAMP_RE.fullmatch(filename)
+    if not match:
+        raise ValueError("Invalid backup filename.")
+    stamp = match["legacy"] or match["named"].replace("-", "").replace("_", "T")
+    return dt.datetime.strptime(stamp, "%Y%m%dT%H%M%S%f").replace(tzinfo=dt.timezone.utc)
+
 
 def local_now():
     """Naive local wall time: schedules follow the Mac's calendar, including DST."""
@@ -302,6 +326,8 @@ class Manager:
         self.restore = Restore(self)
         self.migrate_schedules()
         if start:
+            # Both production entry points hold the exclusive instance lock.
+            self.cleanup_interrupted_backups()
             threading.Thread(target=self.worker, daemon=True).start()
             threading.Thread(target=self.scheduler, daemon=True).start()
 
@@ -404,10 +430,12 @@ class Manager:
                     and meta["file"] == name and meta["verified"] is True
                     and image.is_file() and not image.is_symlink()
                     and image.stat().st_size == meta["compressed_bytes"]):
-                    found.append(meta)
+                    # Catalogue-only field for legacy dates and mixed-format sorting.
+                    # Never rewrite older sidecars or image files.
+                    found.append({**meta, "started_at": backup_file_time(name).isoformat(timespec="microseconds")})
             except (OSError, ValueError, KeyError, TypeError):
                 continue
-        return sorted(found, key=lambda m: m["file"], reverse=True)
+        return sorted(found, key=lambda m: (m["started_at"], m["file"]), reverse=True)
 
     def snapshot(self):
         with self.lock:
@@ -485,6 +513,41 @@ class Manager:
         with self.lock:
             self.jobs[identity].update(stage=stage, done=done, total=total, speed=speed, message=message)
 
+    def cleanup_interrupted_backups(self):
+        """Remove only abandoned Pi Vault partials in registered device folders.
+
+        Called before the worker starts, while the production instance lock is held.
+        Never remove finished images, orphaned final images, or arbitrary files.
+        """
+        try:
+            self.check_storage()
+        except (OSError, RuntimeError):
+            return
+        for device in self.devices:
+            folder = self.folder(device)
+            if folder.is_symlink() or not folder.is_dir():
+                continue
+            try:
+                for partial in folder.glob("*.img.gz.partial"):
+                    try:
+                        name = partial.name[:-len(".partial")]
+                        backup_file_time(name)
+                        if partial.is_symlink() or not partial.is_file():
+                            continue
+                        # A matching final image or sidecar is unusual; preserve all
+                        # files in this case rather than guessing which is valid.
+                        if (folder / name).exists() or (folder / (name + ".json")).exists():
+                            continue
+                        self.check_storage()
+                        partial.unlink()
+                        self.log(device, "Interrupted", "Removed incomplete backup: " + partial.name)
+                    except (OSError, RuntimeError) as exc:
+                        self.log(device, "Cleanup warning", str(exc))
+                    except ValueError:
+                        continue
+            except OSError as exc:
+                self.log(device, "Cleanup warning", str(exc))
+
     def prune(self, device):
         warnings = []
         for meta in self.backups(device)[device["keep"]:]:
@@ -536,8 +599,11 @@ class Manager:
                 raise RuntimeError("Not enough free space to start (at least 2 GiB required)")
             folder = self.folder(device)
             folder.mkdir(mode=0o700,exist_ok=True)
-            stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")+"-"+uuid.uuid4().hex[:8]
-            path = folder / (stamp+".img.gz")
+            path = folder / backup_filename(device["name"])
+            # Refuse even a very unlikely collision, including an orphaned sidecar.
+            if any(candidate.exists() or candidate.is_symlink() for candidate in
+                   (path, path.with_name(path.name+".json"), path.with_name(path.name+".partial"))):
+                raise RuntimeError("Backup filename already exists; retry to generate a new name.")
             tmp = path.with_name(path.name+".partial")
             if sys.platform == "darwin":
                 caf = subprocess.Popen(["/usr/bin/caffeinate","-i","-m","-w",str(os.getpid())],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
@@ -581,7 +647,11 @@ class Manager:
                 self.notify_failure(device,str(e))
         finally:
             if tmp:
-                tmp.unlink(missing_ok=True)
+                try:
+                    self.check_storage()
+                    tmp.unlink(missing_ok=True)
+                except (OSError, RuntimeError) as exc:
+                    self.log(device, "Cleanup warning", "Could not remove incomplete backup: " + str(exc))
             if caf:
                 caf.terminate()
                 with contextlib.suppress(subprocess.TimeoutExpired):

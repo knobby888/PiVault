@@ -36,20 +36,21 @@
     <div class="note"><div class="note-icon">i</div><div><strong>About live backups</strong><p>Disk images are made while your Pi is running. Verification checks the complete image, compression and SHA-256, not filesystem consistency or bootability. Keep application exports and test a restore on a spare SD card.</p></div></div>
   </section>
   <section id="history" hidden>
-    <div class="section-heading"><div><h2>Verified backup images</h2><p>Each listed image passed a full read-back check when created.</p></div></div>
-    <div class="panel"><div class="table-wrap"><table><thead><tr><th>Raspberry Pi</th><th>Created</th><th>Size</th><th>Original disk</th><th>Location</th></tr></thead><tbody id="history-rows"></tbody></table></div><div id="history-empty" class="empty-inline">No verified images yet. Run your first backup from Overview.</div></div>
+    <div class="section-heading"><div><h2>Verified backup images</h2><p>Each listed image passed a full read-back check when created. Retention removes older verified images only after a new verified backup succeeds.</p></div></div>
+    <div class="panel"><div class="table-wrap"><table><thead><tr><th>Raspberry Pi</th><th>Created</th><th>Compressed</th><th>Original disk</th><th>Status</th><th>Location</th></tr></thead><tbody id="history-rows"></tbody></table></div><div id="history-empty" class="empty-inline">No verified images yet. Run your first backup from Overview.</div></div>
     <div class="section-heading activity-head"><div><h2>Recent activity</h2><p>Saved job results and errors.</p></div></div>
     <div id="activity" class="panel activity"></div>
   </section>
   <section id="restore" hidden>
     <div class="note"><div class="note-icon">!</div><div><strong>Restoring erases the destination card.</strong><p>Insert only the spare SD card you intend to erase, using your built-in or external SD reader. Disconnect unrelated removable drives. Internal fixed disks, APFS disks and disks holding your backups are excluded. A verified live image is not a guarantee that the Pi will boot.</p></div></div>
+    <div class="panel setup-panel restore-panel backup-picker">
+      <div class="restore-heading"><h2>Choose a verified backup</h2><label class="backup-filter" for="restore-device">Show Raspberry Pi<select id="restore-device"><option value="">All Raspberry Pis</option></select></label></div>
+      <div class="table-wrap backup-list"><table class="backup-table"><thead><tr><th>Choose</th><th>Raspberry Pi / image file</th><th>Backup date</th><th>Compressed</th><th>Original disk</th><th>Status</th></tr></thead><tbody id="restore-backup-rows"></tbody></table></div>
+      <p id="restore-backup-empty" hidden>No verified backups for this device.</p>
+      <div class="selected-backup" aria-live="polite"><strong id="restore-source-name">No backup selected</strong><p id="restore-source-details">Select a verified backup to check the required card capacity.</p><p id="restore-source-file" class="backup-filename" hidden></p></div>
+    </div>
     <div class="restore-layout">
       <div class="panel setup-panel restore-panel">
-        <h2>Choose a backup</h2>
-        <label for="restore-image">Verified disk image</label>
-        <select id="restore-image"><option value="">Select a backup…</option></select>
-        <p id="restore-image-details">The original disk size determines the required card capacity.</p>
-        <div class="form-divider"></div>
         <div class="restore-heading"><h2>Choose destination</h2><button class="secondary" id="restore-scan">Scan for SD cards</button></div>
         <label for="restore-disk">Eligible removable disks</label>
         <select id="restore-disk"><option value="">Scan for SD cards…</option></select>
@@ -62,6 +63,7 @@
       </div>
       <div class="panel setup-panel restore-panel">
         <h2>Restore progress</h2>
+        <p id="restore-job-source" class="backup-filename" hidden></p>
         <div id="restore-status" class="restore-status" role="status" aria-live="polite">No restore in progress.</div>
         <div id="restore-progress-wrap" hidden><div class="progress-top"><b id="restore-percent">0%</b><span id="restore-bytes"></span></div><div class="progressbar"><div id="restore-bar"></div></div><p id="restore-rate"></p></div>
         <div id="restore-authorization" hidden>
@@ -167,7 +169,7 @@
       <h2>5. Menu bar and automatic backups</h2>
       <ol>
         <li>Open Pi Vault from Applications or add it to the Dock. Click the menu bar icon to reopen the dashboard.</li>
-        <li>For automatic backups, use <strong>Edit</strong> on each Pi, enable automatic backups and select daily, weekly or monthly, the day, time and retention. Missed runs catch up when Pi Vault can run; failures retry every 15 minutes.</li>
+        <li>For automatic backups, use <strong>Edit</strong> on each Pi, enable automatic backups and select daily, weekly or monthly, the day, time and retention. Missed runs catch up when Pi Vault can run; failures retry every 15 minutes. Older verified images are removed only after a successful new backup. Incomplete files are cleaned up and cannot be restored.</li>
         <li>In the Pi Vault menu, enable <strong>Start backups at login</strong> if you want scheduled backups and the menu bar icon to start automatically when you log in. To stop all jobs safely, use <strong>Stop Backup Service and Quit…</strong> after active jobs finish.</li>
         <li>Keep Pi Vault running (you may close its window). The menu bar icon shows backup and restoration progress. The Mac must be awake and connected to run a backup; a missed schedule is caught up when the service is available.</li>
       </ol>
@@ -176,7 +178,7 @@
     <div class="panel setup-panel"><h2>Backup location</h2><p>Images are stored locally on your Mac. Each registered Pi gets its own folder.</p><div class="path" id="storage-path">Loading…</div><p>Use Finder → Go → Go to Folder to open a path. Do not delete image sidecar JSON files if you want their backups listed here.</p></div>
     <div class="panel setup-panel"><h2>Restore a Pi</h2><p>Use the new <strong>Restore</strong> tab for guided card detection, authorization, writing and full read-back verification. The manual Raspberry Pi Imager method below remains available.</p><ol><li>Find the desired <code>.img.gz</code> and its <code>.json</code> sidecar in Backup history.</li><li>Decompress a copy of the image with <code>gzip -dc</code> in Terminal; allow room for the original disk size.</li><li>Open Raspberry Pi Imager, choose <strong>Use custom</strong> and select the decompressed <code>.img</code>.</li><li>Write it to a blank SD card at least as large in actual bytes as the original disk. Double-check the destination: writing erases it.</li><li>Try the recovered card on a spare Pi or with the original Pi disconnected to avoid duplicate identities.</li></ol><p>See the included README for exact commands, scheduled backup setup and limitations.</p></div>
   </section>
-  <footer>Pi Vault v2.0 beta 4 <span>•</span> No cloud services <span>•</span> Local SSH backups</footer>
+  <footer>Pi Vault v2.0 beta 5 <span>•</span> No cloud services <span>•</span> Local SSH backups</footer>
 </main>
 <div id="device-modal-backdrop" class="device-modal-backdrop" hidden></div>
 <dialog id="device-dialog" role="dialog" aria-modal="true" aria-labelledby="dialog-heading">
@@ -194,7 +196,7 @@
       <label id="schedule-monthday" hidden>Day of the month<input name="month_day" type="number" min="1" max="31" value="1" required><small>For shorter months, uses the last day.</small></label>
       <p id="schedule-help" class="form-help">Uses your Mac's local time. If a run is missed, one catch-up backup runs when available; interrupted or failed runs are retried after 15 minutes.</p>
     </div>
-    <label>Keep verified images<input name="keep" type="number" value="7" min="1" max="90" required></label>
+    <label>Keep verified images<input name="keep" type="number" value="7" min="1" max="90" required><small>Oldest images are deleted only after a new verified backup succeeds. Failed attempts never count toward this limit.</small></label>
     <p class="form-help">Older verified images are removed only after a new image completes successfully.</p>
     <div id="form-error" role="alert" hidden></div>
     <div class="form-actions"><button type="button" class="secondary" id="cancel-dialog">Cancel</button><button class="primary" type="submit">Save Raspberry Pi</button></div>

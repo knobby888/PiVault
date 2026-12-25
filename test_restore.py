@@ -144,12 +144,33 @@ class Integration(unittest.TestCase):
             result=self.m.restore.prepare(self.body)
             self.assertEqual(result["stage"],"Awaiting authorization")
             self.assertNotIn("command",result)
+            self.assertEqual(result["source_name"],self.d["name"])
+            self.assertEqual(result["source_file"],self.file)
+            self.assertTrue(result["source_created"].startswith("2026-01-01"))
             self.launch_mock.assert_called_once_with(self.m.restore.request,result["job"])
             with self.assertRaises(ValueError):self.m.enqueue(self.d["id"],"backup")
             with self.assertRaises(ValueError):self.m.restore.prepare(self.body)
             self.m.restore.cancel()
             self.assertEqual(self.m.restore.status()["stage"],"Cancelled")
             self.m.enqueue(self.d["id"],"backup")
+    def test_named_image_uses_captured_name_and_exact_file(self):
+        filename="Homebridge_2026-01-02_12-34-56-123456Z-12345678.img.gz"
+        folder=self.m.folder(self.d)
+        original=folder/self.file
+        path=folder/filename
+        path.write_bytes(original.read_bytes())
+        meta=json.loads(original.with_name(original.name+".json").read_text())
+        meta.update(file=filename,device_name="Homebridge",created="2026-01-02T12:34:56+00:00")
+        path.with_name(path.name+".json").write_text(json.dumps(meta))
+        with mock.patch.object(self.m.restore,"disks",return_value=[CARD]):
+            with self.assertRaises(ValueError):
+                self.m.restore.prepare({**self.body,"file":"../"+filename})
+            result=self.m.restore.prepare({**self.body,"file":filename})
+            self.assertEqual(result["source_name"],"Homebridge")
+            self.assertEqual(result["source_file"],filename)
+            self.assertEqual(result["source_created"],meta["created"])
+            self.launch_mock.assert_called_once()
+
     def test_wrong_confirmation(self):
         with mock.patch.object(self.m.restore,"disks",return_value=[CARD]):
             with self.assertRaises(ValueError):self.m.restore.prepare({**self.body,"confirm":"yes"})

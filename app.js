@@ -93,7 +93,7 @@ function renderDevice(d){
  let status=busy?j.stage:j?.stage==="Failed"?"Failed":d.last_result?.stage==="Failed"?"Last backup failed":latest?"Backed up":d.info?"Connected":"Not tested";
  let style=busy?"running":status.includes("ailed")?"failed":latest||d.info?"good":"";
  top.append(pi,title,element("span","status "+style,status));card.append(top);
- const details=element("div","details");detail(details,"Last verified image",latest?date(latest.created):"Never");
+ const details=element("div","details");detail(details,"Last verified image",latest?date(backupDate(latest)):"Never");
  detail(details,"Schedule",scheduleLabel(d));
  if(d.enabled)detail(details,"Next backup",nextBackupLabel(d));
  detail(details,"Detected disk",d.info?d.info.disk+" · "+size(d.info.bytes):"Not checked");
@@ -122,8 +122,10 @@ function render(){
  if(!ds.length){const empty=element("div","empty");empty.append(element("div","empty-icon","▣"),element("h3","","Connect your first Raspberry Pi"),element("p","","Run the included Connect script on your Mac, then add your Pi to start a verified backup."),button("+ Add Raspberry Pi","primary",()=>openForm()),button("View setup instructions","secondary",()=>navigate("setup")));root.append(empty);}
  else for(const d of ds)root.append(renderDevice(d));
  const tbody=$("history-rows");tbody.replaceChildren();
- for(const {d,b} of ds.flatMap(d=>d.backups.map(b=>({d,b}))).sort((a,b)=>b.b.file.localeCompare(a.b.file))){
-   const tr=element("tr");for(const value of [d.name,date(b.created),size(b.compressed_bytes),size(b.raw_bytes)])tr.append(element("td","",value));
+ for(const {d,b} of restoreChoices()){
+   const tr=element("tr");tr.append(backupIdentityCell(d,b));
+   for(const value of [date(backupDate(b)),size(b.compressed_bytes),size(b.raw_bytes)])tr.append(element("td","",value));
+   const verified=element("td");verified.append(element("span","status good","Verified"));tr.append(verified);
    const td=element("td");td.append(button("Copy path","secondary",async()=>{try{await navigator.clipboard.writeText(d.folder+"/"+b.file);notice("Image path copied.",true);}catch{notice(d.folder+"/"+b.file);}}));tr.append(td);tbody.append(tr);
  }
  $("history-empty").hidden=images>0;
@@ -143,11 +145,50 @@ $("close-dialog").addEventListener("click",()=>closeDeviceDialog());
 $("cancel-dialog").addEventListener("click",()=>closeDeviceDialog());
 $("device-form").addEventListener("submit",async e=>{e.preventDefault();const f=e.currentTarget,raw=Object.fromEntries(new FormData(f));raw.enabled=f.elements.enabled.checked;if(raw.frequency!=="monthly")raw.month_day="1";if(raw.frequency!=="weekly")raw.weekday="0";if(!raw.time)raw.time="02:00";const btn=f.querySelector("[type=submit]");btn.disabled=true;try{await api("/api/device",raw);closeDeviceDialog();navigate("overview");await refresh();}catch(err){$("form-error").textContent=err.message;$("form-error").hidden=false;}finally{btn.disabled=false;}});
 $("backup-all").addEventListener("click",async()=>{const eligible=state.devices.filter(d=>!active.has(d.job?.stage));if(!eligible.length)return;for(const d of eligible){try{await api("/api/action",{id:d.id,action:"backup"});}catch(e){notice(d.name+": "+e.message);}}await refresh();});
-let restoreDisks=[],restoreScanning=false,restorePreparing=false;
+let restoreDisks=[],restoreScanning=false,restorePreparing=false,selectedBackupId="",restoreListKey="";
 const restoreFinal=new Set(["Complete","Failed","Cancelled","Expired"]);
 function restoreActive(){return !!state.restore?.stage&&!restoreFinal.has(state.restore.stage);}
+function backupName(d,b){return typeof b.device_name==="string"&&b.device_name.trim()?b.device_name:d.name;}
+function backupDate(b){return b.created&&!isNaN(Date.parse(b.created))?b.created:b.started_at;}
+function backupIdentityCell(d,b){
+ const td=element("td","backup-identity"),name=backupName(d,b);
+ td.append(element("strong","",name));
+ td.append(element("small","backup-current",name!==d.name?"Now: "+d.name+" · "+d.host:d.host));
+ td.append(element("small","backup-filename",b.file));
+ return td;
+}
 function restoreChoices(){
- return state.devices.flatMap(d=>d.backups.map(b=>({id:d.id+"|"+b.file,d,b})));
+ return state.devices.flatMap(d=>d.backups.map(b=>({id:d.id+"|"+b.file,d,b})))
+   .sort((a,b)=>String(b.b.started_at||backupDate(b.b)||"").localeCompare(String(a.b.started_at||backupDate(a.b)||""))||b.id.localeCompare(a.id));
+}
+function renderBackupChoices(choices,locked){
+ const filter=$("restore-device");
+ fillChoices(filter,state.devices.filter(d=>d.backups.length).map(d=>({value:d.id,label:d.name+" · "+d.host})),"All Raspberry Pis");
+ filter.disabled=locked;
+ const visible=choices.filter(x=>!filter.value||x.d.id===filter.value);
+ if(selectedBackupId&&!visible.some(x=>x.id===selectedBackupId)){
+   selectedBackupId="";$("restore-confirm").value="";
+ }
+ const key=JSON.stringify([locked,selectedBackupId,visible.map(({id,d,b})=>[id,d.name,d.host,backupName(d,b),backupDate(b),b.compressed_bytes,b.raw_bytes])]);
+ if(key===restoreListKey)return;
+ restoreListKey=key;
+ const rows=$("restore-backup-rows");rows.replaceChildren();
+ $("restore-backup-empty").hidden=visible.length>0;
+ for(const {id,d,b} of visible){
+   const selected=id===selectedBackupId,tr=element("tr",selected?"backup-selected":"");
+   const choose=element("td"),pick=button(selected?"Selected":"Select",selected?"primary":"secondary",()=>{
+     if(selectedBackupId!==id){selectedBackupId=id;$("restore-confirm").value="";}
+     renderRestore();
+     const current=[...rows.querySelectorAll("button")].find(btn=>btn.dataset.backup===id);
+     if(current)current.focus();
+   },locked);
+   pick.dataset.backup=id;pick.setAttribute("aria-pressed",String(selected));
+   pick.setAttribute("aria-label","Select "+backupName(d,b)+" backup "+date(backupDate(b))+" "+b.file);
+   choose.append(pick);tr.append(choose,backupIdentityCell(d,b));
+   for(const value of [date(backupDate(b)),size(b.compressed_bytes),size(b.raw_bytes)])tr.append(element("td","",value));
+   const verified=element("td");verified.append(element("span","status good","Verified"));tr.append(verified);
+   rows.append(tr);
+ }
 }
 function fillChoices(el,list,label){
  const prior=el.value;
@@ -156,20 +197,25 @@ function fillChoices(el,list,label){
  el.replaceChildren(...options);if(options.some(o=>o.value===prior))el.value=prior;
 }
 function renderRestore(){
- const choices=restoreChoices(),imageEl=$("restore-image"),diskEl=$("restore-disk"),confirmEl=$("restore-confirm");
- fillChoices(imageEl,choices.map(x=>({value:x.id,label:x.d.name+" · "+date(x.b.created)+" · "+size(x.b.raw_bytes)})),"Select a backup…");
+ const choices=restoreChoices(),diskEl=$("restore-disk"),confirmEl=$("restore-confirm");
+ const busy=restoreActive(),other=state.devices.some(d=>active.has(d.job?.stage));
+ renderBackupChoices(choices,busy||restorePreparing);
  fillChoices(diskEl,restoreDisks.map(d=>({value:d.id+"|"+d.registry,label:d.name+" · "+d.id+" · "+size(d.size)})),"Select a detected card…");
- const image=choices.find(x=>x.id===imageEl.value),disk=restoreDisks.find(d=>d.id+"|"+d.registry===diskEl.value);
- $("restore-image-details").textContent=image?"Required capacity: "+image.b.raw_bytes.toLocaleString()+" bytes ("+size(image.b.raw_bytes)+")":"Select a verified backup first.";
+ const image=choices.find(x=>x.id===selectedBackupId),disk=restoreDisks.find(d=>d.id+"|"+d.registry===diskEl.value);
+ $("restore-source-name").textContent=image?backupName(image.d,image.b)+" · "+date(backupDate(image.b)):"No backup selected";
+ $("restore-source-details").textContent=image?"Compressed: "+size(image.b.compressed_bytes)+" · Required card capacity: "+image.b.raw_bytes.toLocaleString()+" bytes ("+size(image.b.raw_bytes)+")":"Select a verified backup to check the required card capacity.";
+ $("restore-source-file").hidden=!image;
+ $("restore-source-file").textContent=image?image.b.file:"";
  const fits=!!image&&!!disk&&image.b.raw_bytes<=disk.size&&image.b.raw_bytes%disk.block===0;
  $("restore-disk-details").textContent=disk?disk.size.toLocaleString()+" bytes · "+(image?(fits?"Capacity compatible":"Too small or incompatible block size"):"Select a backup to check capacity"):"Only verified writable removable disks are eligible.";
  $("restore-confirm-hint").textContent=disk?"Type ERASE "+disk.id+" (all existing card contents will be lost).":"Select a destination first.";
- const busy=restoreActive(),other=state.devices.some(d=>active.has(d.job?.stage));
  $("restore-prepare").disabled=busy||other||restorePreparing||!fits||confirmEl.value!=="ERASE "+disk?.id;
- imageEl.disabled=diskEl.disabled=confirmEl.disabled=busy||restorePreparing;
+ diskEl.disabled=confirmEl.disabled=busy||restorePreparing;
  $("restore-scan").disabled=busy||restoreScanning||restorePreparing;
  const r=state.restore||{},stage=r.stage||"No restore in progress";
  $("restore-status").textContent=stage+(r.message?" — "+r.message:"");
+ $("restore-job-source").hidden=!r.source_file;
+ $("restore-job-source").textContent=r.source_file?(r.source_name||"Backup")+" · "+date(r.source_created)+" · "+r.source_file:"";
  const show=!!r.total&&!["Authorizing","Awaiting authorization"].includes(r.stage);
  $("restore-progress-wrap").hidden=!show;
  const percent=r.total?Math.min(100,Math.floor((r.done||0)/r.total*100)):0;
@@ -179,7 +225,7 @@ function renderRestore(){
  $("restore-authorization").hidden=!["Authorizing","Awaiting authorization"].includes(r.stage);
  $("restore-cancel").hidden=r.stage!=="Awaiting authorization";
 }
-$("restore-image").addEventListener("change",renderRestore);
+$("restore-device").addEventListener("change",()=>{$("restore-confirm").value="";renderRestore();});
 $("restore-disk").addEventListener("change",()=>{$("restore-confirm").value="";renderRestore();});
 $("restore-confirm").addEventListener("input",renderRestore);
 $("restore-scan").addEventListener("click",async()=>{
@@ -188,7 +234,7 @@ $("restore-scan").addEventListener("click",async()=>{
  catch(e){notice(e.message);}finally{restoreScanning=false;renderRestore();}
 });
 $("restore-prepare").addEventListener("click",async()=>{
- const image=restoreChoices().find(x=>x.id===$("restore-image").value);
+ const image=restoreChoices().find(x=>x.id===selectedBackupId);
  const disk=restoreDisks.find(d=>d.id+"|"+d.registry===$("restore-disk").value);
  if(!image||!disk)return;
  restorePreparing=true;renderRestore();

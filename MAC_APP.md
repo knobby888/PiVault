@@ -1,7 +1,6 @@
-# Pi Vault 2.0 beta 4 — macOS application
+# Pi Vault 2.0 beta 5 — macOS application
 
-**Keep v1.2.1 as your tested recovery option.** The backup engine and raw-card
-writer are unchanged. The native interface and bundled Python require real Mac
+**Keep v1.2.1 as your tested recovery option.** The raw disk imaging and raw-card writer are unchanged. The native interface and bundled Python require real Mac
 testing, especially SD-card permissions. Do not erase an original Pi card.
 
 ## Install
@@ -20,6 +19,14 @@ testing, especially SD-card permissions. Do not erase an original Pi card.
 ## Usage
 - There is no separate Python installation and no browser required.
 - Use the **Devices → Connect a Raspberry Pi…** menu for the original setup script.
+- Backup history and Restore show the captured Pi name, date, filename, compressed size,
+  original disk size and creation verification. Filter by Pi and explicitly select an image.
+- New filenames contain a safe Pi name, UTC timestamp and unique suffix. Old image files
+  and metadata are not renamed or rewritten. Older apps cannot catalogue Beta 5 filenames.
+- The configured retention count is unchanged. The oldest verified images are deleted
+  only after a new verified backup succeeds. Failed or cancelled jobs discard their
+  partials; on service start, abandoned recognised partials are cleaned up and logged.
+  Unverified final images without metadata are left untouched and cannot be restored.
 - Restore works as before: select image/card, enter the exact erase phrase, approve
   your Mac password in the automatically opened Terminal window, and wait for verification.
 - Close the main window to keep the macOS menu bar monitor running. **Quit Pi Vault**
@@ -37,13 +44,13 @@ testing, especially SD-card permissions. Do not erase an original Pi card.
   Only public GitHub metadata is queried; no credentials or backup data are transmitted.
   GitHub artifact downloads require sign-in. The unsigned beta is not silently installed:
   verify the DMG, finish jobs, stop the service, then replace the application.
-- If the previous version is still running at the same install path, Beta 4 asks it
+- If the previous version is still running at the same install path, the native app asks it
   to stop through its authenticated local shutdown API. It never interrupts jobs or
   force-kills a different installation.
 
 ## Roll back
 Finish active jobs, turn off **Start backups at login**, then use **Stop Backup
-Service and Quit…**. Disable automatic schedules before reopening an older app that supports only daily schedules. No backup data migration is required.
+Service and Quit…**. Disable automatic schedules before reopening an older app that supports only daily schedules. No backup data migration is required, but previous versions cannot catalogue the new named images. Use Beta 5 or newer for those images.
 Do not remove your backups, SSH keys or application support folder.
 
 ## Build from source on a Mac
