@@ -8,6 +8,7 @@ import pathlib
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest import mock
 import app
@@ -173,6 +174,65 @@ class Tests(unittest.TestCase):
         self.m.run_job(self.m.q.get_nowait())
         self.assertEqual(self.m.jobs[self.i]["stage"],"Cancelled")
         self.assertEqual(self.m.backups(self.d),[])
+    def wait_for(self, condition, seconds=4):
+        deadline=time.monotonic()+seconds
+        while not condition():
+            if time.monotonic()>=deadline:
+                self.fail("Timed out waiting for job stage")
+            time.sleep(.02)
+
+    def test_cancel_during_stalled_connection(self):
+        def slow(d,k):
+            return [sys.executable,"-c","import time; time.sleep(30)"]
+        with mock.patch.object(app,"ssh_cmd",side_effect=slow):
+            t=threading.Thread(target=self.runjob,daemon=True);t.start()
+            self.wait_for(lambda:self.m.jobs.get(self.i,{}).get("stage")=="Connecting")
+            self.m.action(self.i,"cancel")
+            t.join(4)
+            self.assertFalse(t.is_alive())
+        self.assertEqual(self.m.jobs[self.i]["stage"],"Cancelled")
+        self.assertEqual(self.m.backups(self.d),[])
+
+    def test_cancel_during_stalled_image_preserves_verified_backups(self):
+        self.assertEqual(self.runjob(),"Complete")
+        self.assertEqual(self.runjob(),"Complete")
+        original=[b["file"] for b in self.m.backups(self.d)]
+        def slow(d,k):
+            return fake_cmd(d,k) if k=="info" else [sys.executable,"-c","import sys,time;sys.stdout.buffer.write(b'x'*1024);sys.stdout.flush();time.sleep(30)"]
+        with mock.patch.object(app,"ssh_cmd",side_effect=slow):
+            t=threading.Thread(target=self.runjob,daemon=True);t.start()
+            self.wait_for(lambda:bool(list(self.m.folder(self.d).glob("*.partial"))))
+            self.m.action(self.i,"cancel")
+            self.assertTrue(self.m.jobs[self.i]["cancel_requested"])
+            t.join(4)
+            self.assertFalse(t.is_alive())
+        self.assertEqual(self.m.jobs[self.i]["stage"],"Cancelled")
+        self.assertEqual([b["file"] for b in self.m.backups(self.d)],original)
+        self.assertEqual(list(self.m.folder(self.d).glob("*.partial")),[])
+
+    def test_cancel_during_verification_and_finish_boundary(self):
+        self.assertEqual(self.runjob(),"Complete")
+        original=[b["file"] for b in self.m.backups(self.d)]
+        entered=threading.Event()
+        def verify(path,total,digest,update,stop):
+            entered.set()
+            if stop.wait(4):raise app.Cancelled("Verification cancelled")
+            raise RuntimeError("Cancel not received")
+        with mock.patch.object(app,"verify_image",side_effect=verify):
+            t=threading.Thread(target=self.runjob,daemon=True);t.start()
+            self.assertTrue(entered.wait(4))
+            self.m.action(self.i,"cancel")
+            t.join(4)
+            self.assertFalse(t.is_alive())
+        self.assertEqual(self.m.jobs[self.i]["stage"],"Cancelled")
+        self.assertEqual([b["file"] for b in self.m.backups(self.d)],original)
+        self.assertEqual(list(self.m.folder(self.d).glob("*.partial")),[])
+        self.m.enqueue(self.i,"backup")
+        self.m.update(self.i,"Finishing")
+        with self.assertRaisesRegex(ValueError,"verified image"):
+            self.m.action(self.i,"cancel")
+        self.assertFalse(self.m.jobs[self.i]["stop"].is_set())
+
     def test_cancel_stream(self):
         target=self.m.backup_dir/"cancel.partial"
         stop=threading.Event()

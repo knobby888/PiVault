@@ -163,19 +163,53 @@ def ssh_cmd(device, action):
 def error_text(value):
     return value.decode("utf-8", "replace").strip()[-1600:]
 
-def remote_info(device):
-    result = subprocess.run(ssh_cmd(device, "info"), stdout=subprocess.PIPE,
-                            stderr=subprocess.PIPE, timeout=35)
-    if result.returncode:
-        raise RuntimeError(error_text(result.stderr) or "SSH connection failed. Run the Connect script first.")
+def stop_process(proc):
+    """Stop only this job's own SSH child, never a shared service."""
+    if proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+
+
+def remote_info(device, stop=None):
+    stop = stop or threading.Event()
+    if stop.is_set():
+        raise Cancelled("Connection cancelled")
+    proc = subprocess.Popen(ssh_cmd(device, "info"), stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, stdin=subprocess.DEVNULL)
+    deadline = time.monotonic() + 35
     try:
-        hostname, disk, size = result.stdout.decode().strip().split("\t")
-        size = int(size)
-        if not disk.startswith("/dev/") or size <= 0 or not hostname:
-            raise ValueError()
-    except (ValueError, UnicodeError):
-        raise RuntimeError("Unexpected Pi response. Run the Connect script again.")
-    return {"hostname": hostname, "disk": disk, "bytes": size}
+        while True:
+            if stop.is_set():
+                raise Cancelled("Connection cancelled")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise RuntimeError("SSH connection timed out")
+            try:
+                stdout, stderr = proc.communicate(timeout=min(.25, remaining))
+                break
+            except subprocess.TimeoutExpired:
+                continue
+        if stop.is_set():
+            raise Cancelled("Connection cancelled")
+        if proc.returncode:
+            raise RuntimeError(error_text(stderr) or "SSH connection failed. Run the Connect script first.")
+        try:
+            hostname, disk, size = stdout.decode().strip().split("\t")
+            size = int(size)
+            if not disk.startswith("/dev/") or size <= 0 or not hostname:
+                raise ValueError()
+        except (ValueError, UnicodeError):
+            raise RuntimeError("Unexpected Pi response. Run the Connect script again.")
+        return {"hostname": hostname, "disk": disk, "bytes": size}
+    finally:
+        stop_process(proc)
+        proc.stdout.close()
+        proc.stderr.close()
+
 
 def read_image(device, target, total, update, stop, reserve_dir):
     """SSH stdout is raw bytes; do not allocate a tty. Verify exit status and byte count."""
@@ -196,7 +230,9 @@ def read_image(device, target, total, update, stop, reserve_dir):
                 while sel.get_map():
                     if stop.is_set():
                         raise Cancelled("Backup cancelled")
-                    events = sel.select(1)
+                    events = sel.select(.25)
+                    if stop.is_set():
+                        raise Cancelled("Backup cancelled")
                     if time.monotonic() - last_read > 120:
                         raise RuntimeError("No image data received for 120 seconds")
                     for key, _ in events:
@@ -221,9 +257,24 @@ def read_image(device, target, total, update, stop, reserve_dir):
                             if last_read - last_update >= 0.5:
                                 update("Imaging", count, total, count / max(last_read - start, .01))
                                 last_update = last_read
+            if stop.is_set():
+                raise Cancelled("Backup cancelled")
             file.flush()
             os.fsync(file.fileno())
-        code = proc.wait(timeout=15)
+        deadline = time.monotonic() + 15
+        while True:
+            if stop.is_set():
+                raise Cancelled("Backup cancelled")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise RuntimeError("SSH imaging did not finish")
+            try:
+                code = proc.wait(timeout=min(.25, remaining))
+                break
+            except subprocess.TimeoutExpired:
+                continue
+        if stop.is_set():
+            raise Cancelled("Backup cancelled")
         if code != 0:
             raise RuntimeError(error_text(stderr) or f"SSH imaging exited with status {code}")
         if count != total:
@@ -231,13 +282,7 @@ def read_image(device, target, total, update, stop, reserve_dir):
         update("Imaging", count, total, count / max(time.monotonic() - start, .01))
         return digest.hexdigest()
     finally:
-        if proc.poll() is None:
-            proc.terminate()
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait()
+        stop_process(proc)
         proc.stdout.close()
         proc.stderr.close()
 
@@ -486,7 +531,8 @@ class Manager:
             if self.is_active(identity):
                 raise ValueError("This Pi already has a job queued or running.")
             self.jobs[identity] = {"stage":"Queued", "kind":kind, "done":0, "total":0,
-                                   "speed":0, "automatic":automatic, "message":"Waiting for the backup queue", "stop":threading.Event()}
+                                   "speed":0, "automatic":automatic, "cancel_requested":False,
+                    "message":"Waiting for the backup queue", "stop":threading.Event()}
             self.q.put(identity)
             self.log(self.get(identity),"Queued",("Scheduled backup" if automatic else kind.capitalize())+" queued")
 
@@ -494,9 +540,14 @@ class Manager:
         with self.lock:
             d = self.get(identity)
             if kind == "cancel":
-                if self.is_active(identity):
-                    self.jobs[identity]["stop"].set()
-                    self.jobs[identity]["message"] = "Cancellation requested"
+                if not self.is_active(identity):
+                    raise ValueError("This job has already finished.")
+                job = self.jobs[identity]
+                if job["stage"] == "Finishing":
+                    raise ValueError("The verified image is being saved. Let this final step finish.")
+                job["stop"].set()
+                job["cancel_requested"] = True
+                job["message"] = "Stopping safely; waiting for current I/O and deleting incomplete data."
                 return
             if kind == "remove":
                 if self.is_active(identity):
@@ -511,7 +562,10 @@ class Manager:
 
     def update(self, identity, stage, done=0, total=0, speed=0, message=""):
         with self.lock:
-            self.jobs[identity].update(stage=stage, done=done, total=total, speed=speed, message=message)
+            job = self.jobs[identity]
+            if job["stop"].is_set() and stage in ACTIVE:
+                message = "Stopping safely; waiting for current I/O and deleting incomplete data."
+            job.update(stage=stage, done=done, total=total, speed=speed, message=message)
 
     def cleanup_interrupted_backups(self):
         """Remove only abandoned Pi Vault partials in registered device folders.
@@ -584,15 +638,18 @@ class Manager:
             if stop.is_set():
                 raise Cancelled("Job cancelled")
             self.update(identity,"Connecting",message="Checking SSH access and disk size")
-            info = remote_info(device)
+            info = remote_info(device, stop)
             if stop.is_set():
                 raise Cancelled("Job cancelled")
             with self.lock:
                 self.get(identity)["info"] = info
                 self.save()
             if kind == "test":
-                self.log(device,"Complete",f"Connection test passed · {info['disk']}")
-                self.update(identity, "Complete",message=f"Connected · {info['disk']} · {info['bytes']:,} bytes")
+                with self.lock:
+                    if stop.is_set():
+                        raise Cancelled("Connection cancelled")
+                    self.log(device,"Complete",f"Connection test passed · {info['disk']}")
+                    self.update(identity, "Complete",message=f"Connected · {info['disk']} · {info['bytes']:,} bytes")
                 return
             self.check_storage()
             if shutil.disk_usage(self.backup_dir).free < MIN_FREE * 2:
@@ -611,14 +668,18 @@ class Manager:
             digest = read_image(device,tmp,info["bytes"],update,stop,folder)
             update("Verifying",0,info["bytes"])
             verify_image(tmp, info["bytes"],digest,update,stop)
-            if stop.is_set():
-                raise Cancelled("Backup cancelled")
-            self.update(identity,"Finishing",info["bytes"],info["bytes"],message="Saving verified image and applying retention")
+            # Atomically cross the cancellation boundary. Once Finishing begins,
+            # the verified image must be committed and retention may run.
+            with self.lock:
+                if stop.is_set():
+                    raise Cancelled("Backup cancelled")
+                self.update(identity,"Finishing",info["bytes"],info["bytes"],message="Saving verified image and applying retention")
             meta = {"file":path.name, "device_id":identity, "device_name":device["name"], "created":now(),
                     "disk":info["disk"], "raw_bytes":info["bytes"], "compressed_bytes":tmp.stat().st_size,
                     "sha256_uncompressed":digest, "verified":True, "method":"non-atomic live disk image"}
             # A crash between these writes leaves an unlisted image, never an assumed success.
             os.replace(tmp,path)
+            tmp = None
             atomic_json(path.with_name(path.name+".json"),meta)
             warnings = self.prune(device)
             msg = "Image saved and SHA-256 verified."
@@ -632,17 +693,29 @@ class Manager:
                 self.update(identity,"Complete",info["bytes"],info["bytes"],message=msg)
                 self.log(device,"Complete",msg)
         except Exception as e:
-            stage = "Cancelled" if isinstance(e, Cancelled) else "Failed"
+            cancelled = isinstance(e, Cancelled) or (stop.is_set() and job["stage"] != "Finishing")
+            stage = "Cancelled" if cancelled else "Failed"
+            message = "Backup cancelled" if cancelled and kind == "backup" else "Job cancelled" if cancelled else str(e)
+            # Finish cleanup before marking the job inactive, so the service cannot
+            # shut down or start another job while partial deletion is pending.
+            if tmp:
+                try:
+                    self.check_storage()
+                    tmp.unlink(missing_ok=True)
+                except (OSError, RuntimeError) as exc:
+                    message += "; incomplete file cleanup deferred: " + str(exc)
+                    self.log(device, "Cleanup warning", message)
+                tmp = None
             repeated_retry = False
             with self.lock:
                 if kind == "backup":
                     saved = self.get(identity)
                     repeated_retry = bool(job.get("automatic") and saved.get("schedule_retry_at"))
-                    saved["last_result"] = {"stage":stage,"at":now(),"message":str(e)}
+                    saved["last_result"] = {"stage":stage,"at":now(),"message":message}
                     self.finish_schedule(saved, stage, local_now())
                     self.save()
-                self.update(identity,stage,message=str(e))
-                self.log(device,stage,str(e))
+                self.update(identity,stage,message=message)
+                self.log(device,stage,message)
             if kind == "backup" and stage == "Failed" and not repeated_retry:
                 self.notify_failure(device,str(e))
         finally:

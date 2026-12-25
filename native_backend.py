@@ -7,7 +7,7 @@ import threading
 from pathlib import Path
 import app
 
-VERSION = "2.0.0-beta.5"
+VERSION = "2.0.0-beta.6"
 
 
 class NativeManager(app.Manager):
@@ -24,7 +24,7 @@ class NativeManager(app.Manager):
                 j = self.jobs.get(d["id"], {})
                 if self.is_active(d["id"]):
                     total, done = j.get("total", 0), j.get("done", 0)
-                    active.append({"name":d.get("name", "Raspberry Pi"), "stage":j["stage"],
+                    active.append({"name":d.get("name", "Raspberry Pi"), "stage":"Cancelling" if j.get("cancel_requested") else j["stage"],
                                    "kind":j.get("kind", "backup"),
                                    "percent":min(100, max(0, round(100 * done / total))) if total else None})
                 if app.schedule_status(d, current)["overdue"]:

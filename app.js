@@ -5,6 +5,7 @@ const active = new Set(["Queued","Connecting","Imaging","Verifying","Finishing",
 let view = "overview";
 let alertTimer;
 let dialogOpener;
+const cancelPending=new Set();
 function showDeviceDialog(){
  const dialog=$("device-dialog");
  dialogOpener=document.activeElement;
@@ -51,6 +52,18 @@ function date(s){if(!s)return "Never";const d=new Date(s);return isNaN(d)?"Unkno
 function notice(message,good=false){clearTimeout(alertTimer);$("alert").textContent=message;$("alert").className=good?"success":"";$("alert").hidden=false;alertTimer=setTimeout(()=>{$("alert").hidden=true;},7000);}
 async function api(path,body){const r=await fetch(path,{method:"POST",headers:{"Content-Type":"application/json","X-Pi-Vault-Token":state.token},body:JSON.stringify(body)});const data=await r.json();if(!r.ok)throw new Error(data.error||"Request failed");return data;}
 async function action(d,kind){try{await api("/api/action",{id:d.id,action:kind});await refresh();}catch(e){notice(e.message);}}
+async function cancelBackup(d){
+ if(cancelPending.has(d.id))return;
+ cancelPending.add(d.id);render();
+ try{
+   await api("/api/action",{id:d.id,action:"cancel"});
+   const job=state.devices.find(x=>x.id===d.id)?.job;
+   if(job&&active.has(job.stage)&&job.stage!=="Finishing")job.cancel_requested=true;
+   notice("Cancellation requested. Waiting for the backup to stop safely.",true);
+   await refresh();
+ }catch(e){notice(e.message);}
+ finally{cancelPending.delete(d.id);render();}
+}
 const weekdays=["Monday","Tuesday","Wednesday","Thursday","Friday","Saturday","Sunday"];
 function updateScheduleForm(){
  const form=$("device-form"), enabled=form.elements.enabled.checked, freq=form.elements.frequency.value;
@@ -86,11 +99,14 @@ function nextBackupLabel(d){
 }
 function detail(parent,title,value){const wrap=element("div");wrap.append(element("small","",title),element("strong","",value));parent.append(wrap);}
 function renderDevice(d){
- const j=d.job, busy=active.has(j?.stage), latest=d.backups[0], card=element("article","device");
+ const j=d.job,busy=active.has(j?.stage),latest=d.backups[0],card=element("article","device");
+ const cancelling=busy&&(j.cancel_requested||cancelPending.has(d.id)),finishing=j?.stage==="Finishing";
+ card.dataset.deviceId=d.id;
+ card.dataset.controlsKey=JSON.stringify([busy,!!cancelling,finishing,restoreActive(),busy?null:[d.name,d.host,d.user,d.port,d.keep,d.time,d.frequency,d.weekday,d.month_day,d.enabled]]);
  const top=element("div","device-top");
  const pi=element("div","pi-icon","▣");pi.setAttribute("aria-hidden","true");
  const title=element("div","device-title");title.append(element("h3","",d.name),element("small","",d.user+"@"+d.host+":"+d.port));
- let status=busy?j.stage:j?.stage==="Failed"?"Failed":d.last_result?.stage==="Failed"?"Last backup failed":latest?"Backed up":d.info?"Connected":"Not tested";
+ let status=cancelling?"Cancelling…":busy?j.stage:j?.stage==="Cancelled"?"Cancelled":j?.stage==="Failed"?"Failed":d.last_result?.stage==="Failed"?"Last backup failed":d.last_result?.stage==="Cancelled"?"Last backup cancelled":latest?"Backed up":d.info?"Connected":"Not tested";
  let style=busy?"running":status.includes("ailed")?"failed":latest||d.info?"good":"";
  top.append(pi,title,element("span","status "+style,status));card.append(top);
  const details=element("div","details");detail(details,"Last verified image",latest?date(backupDate(latest)):"Never");
@@ -100,7 +116,8 @@ function renderDevice(d){
  detail(details,"Stored images",d.backups.length+" / "+d.keep+" · "+size(d.backups.reduce((n,b)=>n+b.compressed_bytes,0)));
  card.append(details);
  const job=element("div","job-info");
- if(busy&&j.total>0){const percent=Math.min(100,Math.floor(j.done/j.total*100));
+ if(cancelling){job.append(element("p","","Stopping safely and removing incomplete backup data. Existing verified images will remain."));}
+ else if(busy&&j.total>0){const percent=Math.min(100,Math.floor(j.done/j.total*100));
  const line=element("div","progress-top");line.append(element("b","",j.stage+" "+percent+"%"),element("span","",size(j.done)+" / "+size(j.total)));
  const bar=element("div","progressbar"),fill=element("div");fill.style.width=percent+"%";bar.append(fill);job.append(line,bar);
  const eta=j.speed>0?Math.max(0,Math.ceil((j.total-j.done)/j.speed/60)):null;
@@ -108,7 +125,7 @@ function renderDevice(d){
  }else job.append(element("p","",j?.message||d.last_result?.message||"Run Test connection to confirm SSH access."));
  card.append(job);
  const controls=element("div","actions");controls.append(button("Back up now","primary",()=>action(d,"backup"),busy||restoreActive()),button("Test connection","secondary",()=>action(d,"test"),busy||restoreActive()));
- if(busy)controls.append(button("Cancel","danger",()=>action(d,"cancel")));
+ if(busy)controls.append(button(cancelling?"Cancelling…":finishing?"Finishing…":"Cancel","danger",()=>cancelBackup(d),cancelling||finishing));
  else {controls.append(element("div","spacer"),button("Edit","secondary",()=>openForm(d)),button("Remove","secondary",()=>{if(confirm("Remove "+d.name+" from Pi Vault? Its existing images will remain on disk in "+d.folder))action(d,"remove");}));}
  card.append(controls);return card;
 }
@@ -118,9 +135,24 @@ function render(){
  const images=ds.reduce((n,d)=>n+d.backups.length,0);$("stat-images").textContent=images;$("stat-storage").textContent=size(storage.backup_bytes);$("stat-free").textContent=size(storage.free);
  $("disk-bar").style.width=storage.total?((storage.total-storage.free)/storage.total*100)+"%":"0%";$("disk-caption").textContent="of "+size(storage.total)+" volume";
  $("storage-path").textContent=storage.path||"—";$("backup-all").disabled=restoreActive()||!ds.some(d=>!active.has(d.job?.stage));
- const root=$("devices");root.replaceChildren();
- if(!ds.length){const empty=element("div","empty");empty.append(element("div","empty-icon","▣"),element("h3","","Connect your first Raspberry Pi"),element("p","","Run the included Connect script on your Mac, then add your Pi to start a verified backup."),button("+ Add Raspberry Pi","primary",()=>openForm()),button("View setup instructions","secondary",()=>navigate("setup")));root.append(empty);}
- else for(const d of ds)root.append(renderDevice(d));
+ const root=$("devices");
+ if(!ds.length){
+   if(!root.querySelector(".empty")){const empty=element("div","empty");empty.append(element("div","empty-icon","▣"),element("h3","","Connect your first Raspberry Pi"),element("p","","Run the included Connect script on your Mac, then add your Pi to start a verified backup."),button("+ Add Raspberry Pi","primary",()=>openForm()),button("View setup instructions","secondary",()=>navigate("setup")));root.replaceChildren(empty);}
+ }else{
+   // Keep the actual action buttons attached across progress refreshes. Replacing
+   // them every two seconds can swallow a click between mouse-down and mouse-up.
+   const current=new Map([...root.children].map(card=>[card.dataset.deviceId,card]));
+   for(const [id,card] of current)if(!ds.some(d=>d.id===id)){card.remove();current.delete(id);}
+   for(const d of ds){
+     const next=renderDevice(d),prior=current.get(d.id);
+     if(!prior){root.append(next);continue;}
+     for(let i=0;i<3;i++)prior.replaceChild(next.children[0],prior.children[i]);
+     if(prior.dataset.controlsKey!==next.dataset.controlsKey){
+       prior.replaceChild(next.children[0],prior.children[3]);
+       prior.dataset.controlsKey=next.dataset.controlsKey;
+     }
+   }
+ }
  const tbody=$("history-rows");tbody.replaceChildren();
  for(const {d,b} of restoreChoices()){
    const tr=element("tr");tr.append(backupIdentityCell(d,b));
