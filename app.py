@@ -338,7 +338,11 @@ def validate_device(raw, old=None):
         raise ValueError("Invalid scheduled day.")
     if not 0 <= weekday <= 6 or not 1 <= month_day <= 31:
         raise ValueError("Choose a valid weekday or day of the month (1–31).")
+    include_in_backup_all = raw.get("include_in_backup_all", (old or {}).get("include_in_backup_all", True))
+    if type(include_in_backup_all) is not bool:
+        raise ValueError("Include in Back up all must be on or off.")
     d = dict(old or {})
+    d["include_in_backup_all"] = include_in_backup_all
     d.update(name=name, host=host, user=user, port=port, keep=keep,
              time=schedule, enabled=raw.get("enabled") is True, frequency=frequency,
              weekday=weekday, month_day=month_day)
@@ -488,7 +492,7 @@ class Manager:
             for d in self.devices:
                 backups = self.backups(d)
                 j = self.jobs.get(d["id"])
-                devices.append({**d, "schedule": schedule_status(d, local_now()), "backups": backups, "folder": str(self.folder(d)),
+                devices.append({**d, "include_in_backup_all": d.get("include_in_backup_all", True), "schedule": schedule_status(d, local_now()), "backups": backups, "folder": str(self.folder(d)),
                                 "job": {k:v for k,v in j.items() if k != "stop"} if j else None})
             try:
                 self.check_storage()
@@ -535,6 +539,17 @@ class Manager:
                     "message":"Waiting for the backup queue", "stop":threading.Event()}
             self.q.put(identity)
             self.log(self.get(identity),"Queued",("Scheduled backup" if automatic else kind.capitalize())+" queued")
+
+    def backup_all(self):
+        """Queue only opted-in, idle Pis; individual and scheduled jobs are independent."""
+        with self.lock:
+            if self.restore.busy():
+                raise ValueError("Finish or cancel the restore before starting another job.")
+            eligible = [d["id"] for d in self.devices
+                        if d.get("include_in_backup_all", True) and not self.is_active(d["id"])]
+            for identity in eligible:
+                self.enqueue(identity, "backup")
+            return len(eligible)
 
     def action(self, identity, kind):
         with self.lock:
@@ -826,6 +841,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 raise ValueError("Invalid request")
             if self.path == "/api/device":
                 self.server.manager.upsert(raw)
+            elif self.path == "/api/backup-all":
+                self.respond(200, {"ok": True, "queued": self.server.manager.backup_all()}); return
             elif self.path == "/api/action":
                 self.server.manager.action(raw.get("id"),raw.get("action"))
             elif self.path == "/api/restore/disks":

@@ -1,5 +1,6 @@
 import base64
 import unittest
+import urllib.error
 from unittest.mock import Mock, patch
 import native_updates as updates
 
@@ -52,6 +53,20 @@ class UpdatesTests(unittest.TestCase):
         self.assertFalse(result["available"])
         self.assertEqual(result["latest"], "2.0.0-beta.4")
         self.assertEqual(result["download_url"], updates.WEB+"/actions/runs/6/artifacts/61")
+
+    def test_beta8_update_skips_unavailable_rewritten_commits(self):
+        base = self.fetcher([run(8), run(7), run(6)],
+                            {8:([artifact(80)],"2.0.0-beta.8"),
+                             7:([artifact(70)],"2.0.0-beta.7"),
+                             6:([artifact(60)],"2.0.0-beta.6")})
+        def fetch(path):
+            if "/contents/native_backend.py?ref=" in path and path.endswith("%040x" % 7):
+                raise urllib.error.HTTPError(path, 404, "Old commit gone", {}, None)
+            return base(path)
+        result = updates.check(fetch, "x86_64", "2.0.0-beta.7")
+        self.assertTrue(result["available"])
+        self.assertEqual(result["latest"], "2.0.0-beta.8")
+        self.assertEqual(result["download_url"], updates.WEB+"/actions/runs/8/artifacts/80")
 
     def test_no_valid_build_fails_cleanly(self):
         fetch=self.fetcher([run(1)], {1:([artifact(1, expired=True)],"2.0.0-beta.5")})

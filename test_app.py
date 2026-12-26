@@ -42,6 +42,62 @@ class Tests(unittest.TestCase):
         identity=self.m.q.get_nowait()
         self.m.run_job(identity)
         return self.m.jobs[identity]["stage"]
+    def test_bulk_backup_defaults_and_legacy_settings(self):
+        self.assertIs(self.d["include_in_backup_all"], True)
+        # Existing Beta 7 configurations do not contain this field.
+        self.d.pop("include_in_backup_all")
+        self.m.save()
+        self.m = app.Manager(self.m.state_dir, self.m.backup_dir, start=False)
+        self.assertIs(self.m.snapshot()["devices"][0]["include_in_backup_all"], True)
+        self.assertEqual(self.m.backup_all(), 1)
+        self.assertEqual(self.m.q.get_nowait(), self.i)
+
+    def test_bulk_exclusion_persists_and_skips_active_devices(self):
+        excluded = self.m.upsert({**self.d, "include_in_backup_all": False})
+        legacy_edit = {k:v for k,v in excluded.items() if k != "include_in_backup_all"}
+        self.assertIs(self.m.upsert({**legacy_edit, "keep": 3})["include_in_backup_all"], False)
+        included = self.m.upsert({"name":"Other Pi", "host":"other.example", "user":"pi"})
+        busy = self.m.upsert({"name":"Busy Pi", "host":"busy.example", "user":"pi"})
+        self.m = app.Manager(self.m.state_dir, self.m.backup_dir, start=False)
+        self.assertIs(self.m.get(self.i)["include_in_backup_all"], False)
+        self.m.enqueue(busy["id"], "test")
+        self.assertEqual(self.m.q.get_nowait(), busy["id"])
+        self.assertEqual(self.m.backup_all(), 1)
+        self.assertEqual(self.m.q.get_nowait(), included["id"])
+        self.assertFalse(self.m.is_active(self.i))
+        self.assertEqual(self.m.backup_all(), 0)
+        self.assertTrue(self.m.q.empty())
+
+    def test_exclusion_does_not_block_individual_backup_or_test(self):
+        self.m.upsert({**self.d, "include_in_backup_all": False})
+        self.assertEqual(self.m.backup_all(), 0)
+        self.assertEqual(self.runjob("test"), "Complete")
+        self.assertEqual(self.runjob("backup"), "Complete")
+        self.assertEqual(len(self.m.backups(self.m.get(self.i))), 1)
+        self.m.upsert({**self.m.get(self.i), "include_in_backup_all": True})
+        self.assertEqual(self.m.backup_all(), 1)
+
+    def test_exclusion_does_not_change_schedule_or_block_due_backup(self):
+        before = dt.datetime(2026, 1, 1, 1, 59)
+        d = self.configure_schedule(before)
+        due = d["schedule_due"]
+        with mock.patch.object(app, "local_now", return_value=before):
+            d = self.m.upsert({**d, "include_in_backup_all": False})
+        self.assertEqual(d["schedule_due"], due)
+        self.m.scheduler_tick(dt.datetime(2026, 1, 1, 2, 0))
+        self.assertEqual(self.m.q.get_nowait(), self.i)
+        self.assertTrue(self.m.jobs[self.i]["automatic"])
+
+    def test_bulk_protects_active_restore_and_validates_boolean(self):
+        for invalid in ("false", 1, None):
+            with self.assertRaises(ValueError):
+                self.m.upsert({**self.d, "include_in_backup_all": invalid})
+        with mock.patch.object(self.m.restore, "busy", return_value=True):
+            with self.assertRaises(ValueError):
+                self.m.backup_all()
+        self.assertTrue(self.m.q.empty())
+        self.assertIs(self.m.get(self.i)["include_in_backup_all"], True)
+
     def test_backup(self):
         self.assertEqual(self.runjob(),"Complete")
         backups=self.m.backups(self.d)

@@ -113,6 +113,19 @@ class NativeTests(unittest.TestCase):
             self.assertEqual(code, 409)
             self.assertIn("Finder could not reveal", result["error"])
 
+    def test_bulk_endpoint_respects_exclusion_and_request_protection(self):
+        included = self.reveal_device("Included", "included.example")
+        excluded = self.manager.upsert({"name":"Excluded", "host":"excluded.example", "user":"pi",
+                                        "include_in_backup_all": False})
+        self.assertEqual(self.request("/api/backup-all", "wrong")[0], 403)
+        self.assertEqual(self.request("/api/backup-all", "test-token", "https://evil.invalid")[0], 403)
+        self.assertTrue(self.manager.q.empty())
+        self.assertEqual(self.request("/api/backup-all", "test-token"), (200, {"ok": True, "queued": 1}))
+        self.assertEqual(self.manager.q.get_nowait(), included["id"])
+        self.assertFalse(self.manager.is_active(excluded["id"]))
+        self.assertEqual(self.request("/api/backup-all", "test-token")[1]["queued"], 0)
+        self.assertEqual(self.request("/api/action", "test-token", body={"id":excluded["id"], "action":"backup"})[0], 200)
+
     def test_native_ping_and_legacy_dashboard(self):
         code, data = self.request("/api/native/ping")
         self.assertEqual(code, 200)

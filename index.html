@@ -189,6 +189,7 @@
     <label>IP address or hostname<input name="host" required placeholder="192.168.0.100 or raspberrypi.local"></label>
     <div class="form-row"><label>SSH username<input name="user" required placeholder="pi"></label><label>SSH port<input name="port" type="number" min="1" max="65535" required value="22"></label></div>
     <div class="form-divider"></div>
+    <label class="switch-label"><input type="checkbox" name="include_in_backup_all" checked><span><b>Include in Back up all</b><small>Turn off to skip this Pi when using Back up all. Individual and scheduled backups still work.</small></span></label>
     <label class="switch-label"><input type="checkbox" name="enabled"><span><b>Automatic backups</b><small>Catch up missed schedules when your Mac and Pi are available.</small></span></label>
     <div id="schedule-fields" class="schedule-fields">
       <div class="form-row"><label>Frequency<select name="frequency"><option value="daily">Daily</option><option value="weekly">Weekly</option><option value="monthly">Monthly</option></select></label><label>Backup time<input name="time" type="time" value="02:00" required></label></div>

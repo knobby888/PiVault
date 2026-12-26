@@ -8,6 +8,7 @@ import json
 import platform
 import re
 import urllib.request
+import urllib.error
 from native_backend import VERSION
 
 REPO = "knobby888/PiVault"
@@ -65,7 +66,15 @@ def check(fetch=fetch_json, arch=None, current=VERSION):
                          and a.get("expired") is False and type(a.get("id")) is int and a["id"] > 0), None)
         if not artifact:
             continue
-        source = fetch("/contents/native_backend.py?ref=" + sha)
+        try:
+            source = fetch("/contents/native_backend.py?ref=" + sha)
+        except urllib.error.HTTPError as exc:
+            # An old Actions run can survive a Git history rewrite even when
+            # its original source commit no longer exists. Never trust a build
+            # whose source version cannot be recovered.
+            if exc.code in (404, 410):
+                continue
+            raise
         if source.get("encoding") != "base64":
             continue
         try:

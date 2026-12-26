@@ -10,7 +10,7 @@ import threading
 from pathlib import Path
 import app
 
-VERSION = "2.0.0-beta.7"
+VERSION = "2.0.0-beta.8"
 
 
 class NativeManager(app.Manager):

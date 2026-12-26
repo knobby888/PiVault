@@ -16,3 +16,15 @@ settings.json
 PiBackups/
 backups/
 .ssh/
+
+# Machine-local configuration, secrets and image metadata
+devices.json
+activity.json
+*.img.gz.json
+*.img.json
+*.img.gz.partial
+*.db
+*.db-wal
+*.db-shm
+.env.*
+dist/
