@@ -56,7 +56,7 @@ final class PiVaultApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNav
     private var showUpdateResult = false
     private var availableUpdate: UpdateInfo?
     private let defaults = UserDefaults.standard
-    private var installedVersion: String { Bundle.main.object(forInfoDictionaryKey: "PiVaultVersion") as? String ?? "2.0.0-beta.10" }
+    private var installedVersion: String { Bundle.main.object(forInfoDictionaryKey: "PiVaultVersion") as? String ?? "2.0.0-beta.11" }
     private var autoUpdates: Bool { defaults.bool(forKey: "AutoCheckUpdates") }
     private let statusSession: URLSession = {
         let config = URLSessionConfiguration.ephemeral
@@ -113,7 +113,7 @@ final class PiVaultApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNav
         menu.addItem(NSMenuItem.separator())
         let open = menu.addItem(withTitle: "Show Pi Vault", action: #selector(showWindow), keyEquivalent: "1")
         open.target = self
-        loginItem = menu.addItem(withTitle: "Start backups at login", action: #selector(toggleLogin), keyEquivalent: "")
+        loginItem = menu.addItem(withTitle: "Launch Pi Vault at login", action: #selector(toggleLogin), keyEquivalent: "")
         loginItem.target = self
         minimisedItem = menu.addItem(withTitle: "Start minimised at login", action: #selector(toggleMinimised), keyEquivalent: "")
         minimisedItem.target = self

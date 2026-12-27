@@ -7,8 +7,8 @@
 <key>CFBundleDisplayName</key><string>Pi Vault</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleShortVersionString</key><string>2.0.0</string>
-<key>CFBundleVersion</key><string>20010</string>
-<key>PiVaultVersion</key><string>2.0.0-beta.10</string>
+<key>CFBundleVersion</key><string>20011</string>
+<key>PiVaultVersion</key><string>2.0.0-beta.11</string>
 <key>CFBundleIconFile</key><string>AppIcon</string>
 <key>LSMinimumSystemVersion</key><string>11.0</string>
 <key>NSHighResolutionCapable</key><true/>

@@ -10,7 +10,7 @@ case "$arch" in
  x86_64) triple=x86_64; digest=869e0b30959beccc616ce14907439f4d0b3170c5830a2362dade07f07b0ed3b8 ;;
  *) echo "Unsupported Mac architecture."; exit 1 ;;
 esac
-version=2.0.0-beta.10
+version=2.0.0-beta.11
 pyver=3.12.15
 date=20261021
 archive="cpython-${pyver}+${date}-${triple}-apple-darwin-install_only.tar.gz"
@@ -27,10 +27,46 @@ tar -xzf "$temp/python.tar.gz" -C "$resources"
 py="$resources/python/bin/python3"
 test -x "$py"
 "$py" -I -c 'import sys; assert sys.version_info[:3] == (3, 12, 15); print(sys.version)'
-for f in app.py nas_storage.py restore.py app.js index.html styles.css pi-setup.sh "Connect a Raspberry Pi.command" README.md native_backend.py native_service.py native_updates.py MAC_APP.md; do
+for f in app.py nas_storage.py restore.py shrink.py app.js index.html styles.css pi-setup.sh "Connect a Raspberry Pi.command" README.md native_backend.py native_service.py native_updates.py MAC_APP.md; do
   cp "$f" "$resources/Engine/"
 done
 chmod +x "$resources/Engine/"*.command "$resources/Engine/pi-setup.sh"
+# Build pinned upstream ext filesystem tools from source for Big Sur; do
+# not copy a Homebrew bottle targeting the runner's newer macOS release.
+e2ver=1.47.3
+e2archive="e2fsprogs-$e2ver.tar.xz"
+e2hash=5d83a47d24f28fb4e0a6e8a145b146e6ff0de4463a16720790041f6fe750e595d749e730016bc3a9255c9ed3172b15e37f0fa8af4e8463f724f6bd221a9fa161
+/usr/bin/curl --fail --location --retry 2 --proto '=https' --tlsv1.2 \
+  "https://www.kernel.org/pub/linux/kernel/people/tytso/e2fsprogs/v$e2ver/$e2archive" -o "$temp/$e2archive"
+"$py" -I - "$temp/$e2archive" "$e2hash" <<'E2HASH'
+import hashlib, pathlib, sys
+assert hashlib.blake2b(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest() == sys.argv[2], "e2fsprogs source checksum mismatch"
+E2HASH
+tar -xf "$temp/$e2archive" -C "$temp"
+mkdir "$temp/e2build"
+(
+  cd "$temp/e2build"
+  export MACOSX_DEPLOYMENT_TARGET=11.0
+  export CC=/usr/bin/clang
+  export CFLAGS="-O2 -arch $arch -mmacosx-version-min=11.0"
+  export LDFLAGS="-arch $arch -mmacosx-version-min=11.0"
+  "$temp/e2fsprogs-$e2ver/configure" --disable-nls --disable-uuidd --disable-fsck
+  make -j"$(sysctl -n hw.ncpu)"
+)
+mkdir -p "$resources/Engine/e2fsprogs" "$resources/ThirdPartySources"
+cp "$temp/e2build/e2fsck/e2fsck" "$temp/e2build/resize/resize2fs" "$resources/Engine/e2fsprogs/"
+# Distribute corresponding upstream source and licenses alongside the tools.
+cp "$temp/$e2archive" "$resources/ThirdPartySources/"
+cp "$temp/e2fsprogs-$e2ver/COPYING" "$resources/ThirdPartySources/e2fsprogs-COPYING"
+for f in "$resources/Engine/e2fsprogs/"*; do
+  # The tools must not depend on runner-only third party shared libraries.
+  /usr/bin/otool -L "$f"
+  if /usr/bin/otool -L "$f" | tail -n +2 | grep -Ev '^[[:space:]]+(/usr/lib/|/System/Library/)' ; then
+    echo "Unexpected external filesystem-tool dependency"; exit 1
+  fi
+  /usr/bin/codesign --force --sign - "$f"
+done
+
 cp Info.plist "$bundle/Contents/Info.plist"
 /usr/bin/plutil -lint "$bundle/Contents/Info.plist"
 # Icon is built locally with AppKit; no online image dependency.
@@ -71,7 +107,10 @@ assert checked >= 2, "Expected native app and embedded Python Mach-O binaries"
 print(f"Verified {checked} Mach-O binaries target macOS 11.0 or earlier ({arch}).")
 PYCOMPAT
 # Test the exact bundled runtime before sealing it.
-PYTHONDONTWRITEBYTECODE=1 "$py" -m unittest -v test_app test_restore test_native test_updates test_nas
+PIVAULT_E2FS_TOOLS="$resources/Engine/e2fsprogs" \
+PIVAULT_MKE2FS="$temp/e2build/misc/mke2fs" \
+PIVAULT_DEBUGFS="$temp/e2build/debugfs/debugfs" \
+PYTHONDONTWRITEBYTECODE=1 "$py" -m unittest -v test_app test_restore test_native test_updates test_nas test_shrink
 "$py" -I -m compileall -q "$resources/python/lib/python3.12"
 # Ad-hoc signing is free: it is NOT Developer ID or notarization.
 while IFS= read -r -d '' f; do

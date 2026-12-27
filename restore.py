@@ -14,6 +14,7 @@ import stat
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 
@@ -205,7 +206,16 @@ def valid_request(req):
     disk=req["disk"]
     if not DISK.fullmatch(disk.get("id","")):
         raise ValueError("Invalid destination.")
-    validate_size(disk,req["bytes"])
+    if req.get("shrink",False) is True:
+        if (type(req["bytes"]) is not int or req["bytes"] <= disk["size"]
+                or req["bytes"] % 512 or disk["block"] != 512):
+            raise ValueError("Fit-to-card requires a smaller 512-byte-sector card.")
+        validate_size(disk,disk["size"])
+    else:
+        validate_size(disk,req["bytes"])
+    if "original_image" in req and (not isinstance(req["original_image"],str)
+            or not Path(req["original_image"]).is_absolute()):
+        raise ValueError("Invalid original image path.")
     if not isinstance(req.get("image"),str) or not Path(req["image"]).is_absolute():
         raise ValueError("Invalid source image.")
 
@@ -213,9 +223,13 @@ def worker(req,emit):
     if sys.platform!="darwin" or os.geteuid()!=0:
         raise ValueError("The writer requires macOS administrator authorization.")
     valid_request(req)
+    if req.get("shrink"):
+        raise ValueError("The writer accepts only fully prepared images that fit.")
     target=req["disk"]; total=req["bytes"]; expected=req["sha256"]
     source_path=Path(req["image"])
     paths=[Path("/"),source_path,Path(req["state"]),HERE]
+    if req.get("original_image"):
+        paths.append(Path(req["original_image"]))
     # A second root-side check, independent from the dashboard.
     matching_disk(target,paths,total)
     rawfd=os.open(source_path,os.O_RDONLY|os.O_NOFOLLOW)
@@ -261,6 +275,8 @@ def worker(req,emit):
                 message="Written and SHA-256 verified. Card ejected; safe to remove."
             except subprocess.SubprocessError:
                 message="Written and SHA-256 verified. Eject the card in Finder before removing."
+            if req.get("resized"):
+                message="Fitted image: "+message+" Original backup unchanged."
             emit({"stage":"Complete","done":total,"total":total,"speed":0,"message":message})
     finally:
         if rawfd is not None: os.close(rawfd)
@@ -343,6 +359,11 @@ class Restore:
                  "sha256":meta["sha256_uncompressed"],"compressed":meta["compressed_bytes"],
                  "image":str(self.m.source_path(device,meta)),"state":str(self.m.state_dir),
                  "expiry":time.time()+1200}
+            if body.get("shrink") is True and req["bytes"] > disk["size"]:
+                from shrink import tools_available
+                if not tools_available():
+                    raise ValueError("Fit-to-card tools are not installed. Use the complete Beta 11 Mac build.")
+                req["shrink"]=True
             valid_request(req)
             atomic(self.request,req)
             atomic(self.status_file,{"job":req["job"],"stage":"Awaiting authorization","done":0,
@@ -350,6 +371,8 @@ class Restore:
                 "target":disk["id"],"name":disk["name"],
                 "source_name":meta.get("device_name") or device["name"],
                 "source_file":meta["file"],
+                "source_location":meta.get("location","local"),
+                "target_registry":disk["registry"],
                 "source_created":meta.get("created") or meta.get("started_at")})
         # Release the lock before launching Terminal: the authorized client
         # must acquire this same lock. The pending request reserves the job.
@@ -396,13 +419,24 @@ def authorize(request,job):
             print(info["stage"], str(info.get("done",0))+"/"+str(info.get("total",0)),info.get("message",""),flush=True)
         proc=None
         caf=None
+        staging=None
         try:
-            matching_disk(req["disk"],[Path("/"),Path(req["image"]),directory,HERE],req["bytes"])
+            capacity_check=req["disk"]["size"] if req.get("shrink") else req["bytes"]
+            matching_disk(req["disk"],[Path("/"),Path(req["image"]),directory,HERE],capacity_check)
             print("Pi Vault restore — destination:",req["disk"]["id"],req["disk"]["name"],req["disk"]["size"],"bytes")
             print("ALL DATA ON THIS CARD WILL BE ERASED. The erase confirmation was entered in Pi Vault.")
+            caf=subprocess.Popen(["/usr/bin/caffeinate","-i","-m","-w",str(os.getpid())])
+            if req.get("shrink"):
+                from shrink import prepare_image
+                staging=tempfile.TemporaryDirectory(prefix="fit-card-",dir=directory)
+                req=prepare_image(req,staging.name,emit)
+                # The original user confirmation is still reserved by this
+                # lock. Refresh only the writer's short authorization window.
+                req["expiry"]=time.time()+1200
+                valid_request(req)
+                matching_disk(req["disk"],[Path("/"),Path(req["image"]),Path(req["original_image"]),directory,HERE],req["bytes"])
             print("Enter the Mac administrator password to authorize. You may minimize this window afterwards.")
             emit({"stage":"Authorizing","message":"Enter your Mac administrator password in the Terminal window that opened automatically."})
-            caf=subprocess.Popen(["/usr/bin/caffeinate","-i","-m","-w",str(os.getpid())])
             # sudo reads its password from the terminal, not the piped request.
             proc=subprocess.Popen(["/usr/bin/sudo","-k",sys.executable,"-I",str(HERE),"--worker"],
                                   stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True)
@@ -423,6 +457,7 @@ def authorize(request,job):
             emit({"stage":"Failed","message":str(exc) or "Restore interrupted. Card may be incomplete."})
         finally:
             if caf: caf.terminate()
+            if staging: staging.cleanup()
 
 def main():
     p=argparse.ArgumentParser()

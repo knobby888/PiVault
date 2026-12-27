@@ -171,6 +171,22 @@ class Integration(unittest.TestCase):
             self.assertEqual(result["source_created"],meta["created"])
             self.launch_mock.assert_called_once()
 
+    def test_smaller_card_requires_explicit_fit_and_tools(self):
+        smaller={**CARD,"size":len(DATA)-512}
+        with mock.patch.object(self.m.restore,"disks",return_value=[smaller]):
+            with self.assertRaises(ValueError):
+                self.m.restore.prepare(self.body)
+            with mock.patch("shrink.tools_available",return_value=False):
+                with self.assertRaisesRegex(ValueError,"tools are not installed"):
+                    self.m.restore.prepare({**self.body,"shrink":True})
+            with mock.patch("shrink.tools_available",return_value=True):
+                result=self.m.restore.prepare({**self.body,"shrink":True})
+            self.assertEqual(result["stage"],"Awaiting authorization")
+            request=json.loads(self.m.restore.request.read_text())
+            self.assertTrue(request["shrink"])
+            self.assertEqual(request["bytes"],len(DATA))
+            self.assertEqual(request["sha256"],DIGEST)
+            self.launch_mock.assert_called_once()
     def test_wrong_confirmation(self):
         with mock.patch.object(self.m.restore,"disks",return_value=[CARD]):
             with self.assertRaises(ValueError):self.m.restore.prepare({**self.body,"confirm":"yes"})

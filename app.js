@@ -272,7 +272,7 @@ function renderBackupChoices(choices,locked){
  }
 
  if(selectedBackupId&&!visible.some(x=>x.id===selectedBackupId)){
-   selectedBackupId="";$("restore-confirm").value="";
+   selectedBackupId="";$("restore-confirm").value="";$("restore-fit").checked=false;
  }
  const key=JSON.stringify([locked,selectedBackupId,visible.map(({id,d,b})=>[id,d.name,d.host,backupName(d,b),backupDate(b),b.compressed_bytes,b.raw_bytes])]);
  if(key===restoreListKey)return;
@@ -282,7 +282,7 @@ function renderBackupChoices(choices,locked){
  for(const {id,d,b} of visible){
    const selected=id===selectedBackupId,tr=element("tr",selected?"backup-selected":"");
    const choose=element("td"),pick=button(selected?"Selected":"Select",selected?"primary":"secondary",()=>{
-     if(selectedBackupId!==id){selectedBackupId=id;$("restore-confirm").value="";}
+     if(selectedBackupId!==id){selectedBackupId=id;$("restore-confirm").value="";$("restore-fit").checked=false;}
      renderRestore();
      const current=[...rows.querySelectorAll("button")].find(btn=>btn.dataset.backup===id);
      if(current)current.focus();
@@ -312,12 +312,20 @@ function renderRestore(){
  $("restore-source-file").hidden=!image;
  $("restore-source-file").textContent=image?image.b.file+" · "+(image.b.location==="local"?"Mac storage":image.b.location):"";
  const fits=!!image&&!!disk&&image.b.raw_bytes<=disk.size&&image.b.raw_bytes%disk.block===0;
- $("restore-disk-details").textContent=disk?disk.size.toLocaleString()+" bytes · "+(image?(fits?"Capacity compatible":"Too small or incompatible block size"):"Select a backup to check capacity"):"Only verified writable removable disks are eligible.";
+ const canFit=!!image&&!!disk&&image.b.raw_bytes>disk.size&&disk.block===512&&image.b.raw_bytes%512===0&&disk.size%512===0;
+ $("restore-fit-area").hidden=!canFit;
+ if(!canFit)$("restore-fit").checked=false;
+ $("restore-fit").disabled=busy||restorePreparing;
+ const willFit=canFit&&$("restore-fit").checked;
+ $("restore-disk-details").textContent=disk?disk.size.toLocaleString()+" bytes · "+(image?(fits?"Capacity compatible":canFit?"Short by "+(image.b.raw_bytes-disk.size).toLocaleString()+" bytes ("+size(image.b.raw_bytes-disk.size)+"). Fit-to-card can attempt a safe resize.":"Incompatible block size"):"Select a backup to check capacity"):"Only verified writable removable disks are eligible.";
  $("restore-confirm-hint").textContent=disk?"Type ERASE "+disk.id+" (all existing card contents will be lost).":"Select a destination first.";
- $("restore-prepare").disabled=busy||other||restorePreparing||!fits||confirmEl.value!=="ERASE "+disk?.id;
+ $("restore-prepare").disabled=busy||other||restorePreparing||!(fits||willFit)||confirmEl.value!=="ERASE "+disk?.id;
  diskEl.disabled=confirmEl.disabled=busy||restorePreparing;
  $("restore-scan").disabled=busy||restoreScanning||restorePreparing;
- const r=state.restore||{},stage=r.stage||"No restore in progress";
+ const previous=state.restore||{};
+ const sameSelection=image&&disk&&previous.source_file===image.b.file&&previous.source_location===(image.b.location||"local")&&previous.target===disk.id&&previous.target_registry===disk.registry;
+ const r=restoreActive()||sameSelection?previous:{};
+ const stage=r.stage||"No restore in progress";
  $("restore-status").textContent=stage+(r.message?" — "+r.message:"");
  $("restore-job-source").hidden=!r.source_file;
  $("restore-job-source").textContent=r.source_file?(r.source_name||"Backup")+" · "+date(r.source_created)+" · "+r.source_file:"";
@@ -333,10 +341,11 @@ function renderRestore(){
 for(const id of ["restore-device","restore-location","restore-search"]){
  $(id).addEventListener(id==="restore-search"?"input":"change",()=>{$("restore-confirm").value="";renderRestore();});
 }
-$("restore-disk").addEventListener("change",()=>{$("restore-confirm").value="";renderRestore();});
+$("restore-disk").addEventListener("change",()=>{$("restore-confirm").value="";$("restore-fit").checked=false;renderRestore();});
+$("restore-fit").addEventListener("change",()=>{$("restore-confirm").value="";renderRestore();});
 $("restore-confirm").addEventListener("input",renderRestore);
 $("restore-scan").addEventListener("click",async()=>{
- restoreScanning=true;restoreDisks=[];$("restore-confirm").value="";renderRestore();
+ restoreScanning=true;restoreDisks=[];$("restore-confirm").value="";$("restore-fit").checked=false;renderRestore();
  try{const result=await api("/api/restore/disks",{});restoreDisks=result.disks;if(!restoreDisks.length)notice("No eligible removable disks. Check that your card is inserted and unlocked.");}
  catch(e){notice(e.message);}finally{restoreScanning=false;renderRestore();}
 });
@@ -345,7 +354,7 @@ $("restore-prepare").addEventListener("click",async()=>{
  const disk=restoreDisks.find(d=>d.id+"|"+d.registry===$("restore-disk").value);
  if(!image||!disk)return;
  restorePreparing=true;renderRestore();
- try{state.restore=await api("/api/restore/prepare",{device:image.d.id,file:image.b.file,location:image.b.location||"local",disk:disk.id,registry:disk.registry,confirm:$("restore-confirm").value});$("restore-confirm").value="";}
+ try{state.restore=await api("/api/restore/prepare",{device:image.d.id,file:image.b.file,location:image.b.location||"local",disk:disk.id,registry:disk.registry,shrink:$("restore-fit").checked,confirm:$("restore-confirm").value});$("restore-confirm").value="";}
  catch(e){notice(e.message);}finally{restorePreparing=false;renderRestore();}
 });
 $("restore-cancel").addEventListener("click",async()=>{try{await api("/api/restore/cancel",{});await refresh();}catch(e){notice(e.message);}});

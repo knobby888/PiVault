@@ -61,6 +61,10 @@
         <select id="restore-disk"><option value="">Scan for SD cards…</option></select>
         <p id="restore-disk-details">Pi Vault lists clearly identified writable removable media, including supported built-in SD readers.</p>
         <div class="form-divider"></div>
+        <div id="restore-fit-area" hidden>
+          <label class="switch-label"><input id="restore-fit" type="checkbox"> Safely fit compatible backup to this smaller card</label>
+          <p>Pi Vault checks and shrinks a temporary copy of a standard Raspberry Pi FAT + ext filesystem image. The original stays unchanged. Requires local working space and may take several minutes. Unsupported layouts or filesystems that cannot fit are refused before erasing the card.</p>
+        </div>
         <label for="restore-confirm">Type the erase confirmation shown below</label>
         <input id="restore-confirm" autocomplete="off" placeholder="ERASE disk…" type="text">
         <p id="restore-confirm-hint">Select a destination first.</p>
@@ -76,7 +80,7 @@
           <p>A Terminal window opens automatically. Enter your Mac administrator password when prompted. No copying or pasting is required. Minimize the window afterwards; keep it open until restoration completes.</p>
           <div class="actions"><button class="danger" id="restore-cancel">Cancel pending restore</button></div>
         </div>
-        <div class="restore-steps"><h3>What happens next</h3><ol><li>Read and verify the entire compressed backup.</li><li>Check the selected disk again and unmount it.</li><li>Write the image directly to the SD card.</li><li>Flush and read back the written bytes for SHA-256 verification.</li></ol><p>After a successful restore, test the card in your Pi before relying on it. Keep the original card safe.</p></div>
+        <div class="restore-steps"><h3>What happens next</h3><ol><li>Read and verify the entire compressed backup. If selected, prepare and check a fitted copy first.</li><li>Check the selected disk again and unmount it.</li><li>Write the image directly to the SD card.</li><li>Flush and read back the written bytes for SHA-256 verification.</li></ol><p>After a successful restore, test the card in your Pi before relying on it. Keep the original card safe.</p></div>
       </div>
     </div>
   </section>
@@ -175,7 +179,7 @@
       <ol>
         <li>Open Pi Vault from Applications or add it to the Dock. Click the menu bar icon to reopen the dashboard.</li>
         <li>For automatic backups, use <strong>Edit</strong> on each Pi, enable automatic backups and select daily, weekly or monthly, the day, time and retention. Missed runs catch up when Pi Vault can run; failures retry every 15 minutes. Older verified images are removed only after a successful new backup. Incomplete files are cleaned up and cannot be restored.</li>
-        <li>In the Pi Vault menu, enable <strong>Start backups at login</strong> if you want scheduled backups and the menu bar icon to start automatically when you log in. Choose <strong>Start minimised at login</strong> in the same menu to hide the dashboard at login. To stop all jobs safely, use <strong>Stop Backup Service and Quit…</strong> after active jobs finish.</li>
+        <li>In the Pi Vault menu, enable <strong>Launch Pi Vault at login</strong> if you want scheduled backups and the menu bar icon to start automatically when you log in. Choose <strong>Start minimised at login</strong> in the same menu to hide the dashboard at login. To stop all jobs safely, use <strong>Stop Backup Service and Quit…</strong> after active jobs finish.</li>
         <li>Keep Pi Vault running (you may close its window). The menu bar icon shows backup and restoration progress. The Mac must be awake and connected to run a backup; a missed schedule is caught up when the service is available.</li>
       </ol>
     </div>
@@ -183,7 +187,7 @@
     <div class="panel setup-panel"><h2>Backup location</h2><p>Choose Mac storage, a local SMB NAS share, or both separately for each Pi in Edit. The default Mac storage location is below. NAS images are saved in the PiVault folder on the selected share.</p><div class="path" id="storage-path">Loading…</div><p>Use Finder → Go → Go to Folder to open a path. Do not delete image sidecar JSON files if you want their backups listed here.</p></div>
     <div class="panel setup-panel"><h2>Restore a Pi</h2><p>Use the new <strong>Restore</strong> tab for guided card detection, authorization, writing and full read-back verification. The manual Raspberry Pi Imager method below remains available.</p><ol><li>Find the desired <code>.img.gz</code> and its <code>.json</code> sidecar in Backup history.</li><li>Decompress a copy of the image with <code>gzip -dc</code> in Terminal; allow room for the original disk size.</li><li>Open Raspberry Pi Imager, choose <strong>Use custom</strong> and select the decompressed <code>.img</code>.</li><li>Write it to a blank SD card at least as large in actual bytes as the original disk. Double-check the destination: writing erases it.</li><li>Try the recovered card on a spare Pi or with the original Pi disconnected to avoid duplicate identities.</li></ol><p>See the included README for exact commands, scheduled backup setup and limitations.</p></div>
   </section>
-  <footer>Pi Vault v2.0 beta 10 <span>•</span> No cloud services <span>•</span> Local SSH backups</footer>
+  <footer>Pi Vault v2.0 beta 11 <span>•</span> No cloud services <span>•</span> Local SSH backups</footer>
 </main>
 <div id="device-modal-backdrop" class="device-modal-backdrop" hidden></div>
 <dialog id="device-dialog" role="dialog" aria-modal="true" aria-labelledby="dialog-heading">

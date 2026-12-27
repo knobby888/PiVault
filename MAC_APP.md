@@ -1,4 +1,4 @@
-# Pi Vault 2.0 beta 10 — macOS application
+# Pi Vault 2.0 beta 11 — macOS application
 
 **Keep v1.2.1 as your tested recovery option.** The image format and raw-card writer are unchanged; SSH cancellation is improved. The native interface and bundled Python require real Mac
 testing, especially SD-card permissions. Do not erase an original Pi card.
@@ -31,7 +31,7 @@ testing, especially SD-card permissions. Do not erase an original Pi card.
   your Mac password in the automatically opened Terminal window, and wait for verification.
 - Close the main window to keep the macOS menu bar monitor running. **Quit Pi Vault**
   exits the monitor but leaves the backup service active.
-- **Start backups at login** is an optional menu toggle, off by default. When enabled,
+- **Launch Pi Vault at login** is an optional menu toggle, off by default. When enabled,
   the service and menu bar monitor run at login; existing enabled preferences are retained.
 - **Stop Backup Service and Quit…** gracefully refuses to stop while a job is active.
 - Each Pi can use a daily, weekly or monthly schedule at your Mac's local time.
@@ -49,7 +49,7 @@ testing, especially SD-card permissions. Do not erase an original Pi card.
   force-kills a different installation.
 
 ## Roll back
-Finish active jobs, turn off **Start backups at login**, then use **Stop Backup
+Finish active jobs, turn off **Launch Pi Vault at login**, then use **Stop Backup
 Service and Quit…**. Disable automatic schedules before reopening an older app that supports only daily schedules. No backup data migration is required, but versions before Beta 5 cannot catalogue the new named images. Use Beta 5 or newer for those images.
 Do not remove your backups, SSH keys or application support folder.
 
@@ -82,3 +82,31 @@ Select Mac storage or a mounted SMB share per Pi in Edit. Use Finder to connect 
 - The overview displays total, used and free space per registered NAS share.
 - **Start minimised at login** controls whether the login-launched dashboard is hidden; manual launches behave normally.
 - Pending local copies can exceed retention until replication succeeds. Test a NAS restore on a spare SD card.
+
+## Beta 11 — restore to a slightly smaller card
+
+Select a verified backup and scan for SD cards. If the card is smaller, the
+Restore page shows the exact byte shortfall. Enable **Safely fit compatible
+backup to this smaller card**, enter the usual erase phrase and start the
+restore. Pi Vault verifies the original gzip image, prepares a temporary copy
+on your Mac, checks its ext filesystem, shrinks it if needed and checks it
+again. Only then does Terminal request administrator approval to write.
+The usual removable-disk checks, full write and SHA-256 read-back verification
+still apply. The verified original backup is never changed.
+
+Supported: standard Raspberry Pi two-primary-partition MBR images (FAT boot,
+ext Linux root, 512-byte logical sectors). GPT, encrypted, additional
+partitions, malformed images, unsupported ext features and filesystems that
+cannot fit are refused before any destination write. Live disk backups may
+require offline filesystem repairs; if automatic safe checking cannot repair
+an image, this operation stops without erasing the card. Local temporary
+space is required (in the user state directory; up to the raw image plus the
+fitted compressed image), even when the backup lives on a NAS. Normal
+same-size and larger-card restores are unchanged. Test booting the restored
+card before relying on it.
+
+The Mac build compiles e2fsprogs 1.47.3 from a pinned, checked upstream source
+archive for macOS 11.0, includes the source/license, and runs an offline ext4
+file-preservation test. No Homebrew installation is required in the completed
+Mac build. The login menu is now **Launch Pi Vault at login**; existing
+settings and scheduling behaviour are unchanged.

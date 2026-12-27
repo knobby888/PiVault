@@ -29,7 +29,7 @@ The native app is ad-hoc signed, not Apple Developer ID signed or notarized. No 
 2. Stop the old version:
    - For the v2 beta, choose **Pi Vault → Stop Backup Service and Quit…**. Keep your start-at-login preference if you want it to remain enabled.
    - For v1.2.1, double-click **Remove Background Service.command** if you installed its background service. Otherwise press Control-C in the old dashboard's Terminal window after jobs finish.
-3. Unzip the downloaded ZIP, then double-click the `PiVault-2.0.0-beta.10-x86_64.dmg` file.
+3. Unzip the downloaded ZIP, then double-click the `PiVault-2.0.0-beta.11-x86_64.dmg` file.
 4. Drag **Pi Vault.app** into **Applications**. If upgrading, replace the existing Pi Vault app. Eject the disk image.
 5. Open Pi Vault from Applications; optionally drag its icon to your Dock for easy access.
 6. If macOS reports an unidentified developer, first verify the download. On Big Sur, the per-app approval is in **System Preferences → Security & Privacy → General → Open Anyway**, if offered. Do not disable Gatekeeper or SIP. Do not open software that macOS identifies as malicious.
@@ -92,14 +92,14 @@ The setup installs a dedicated restricted SSH key, two root-owned backup helpers
 
 | App menu | What it does |
 |---|---|
-| **Start backups at login** | Optional user-level backup service and menu bar monitor; off by default |
+| **Launch Pi Vault at login** | Optional user-level backup service and menu bar monitor; off by default |
 | **Quit Pi Vault (keep backups running)** | Closes the app window while the backup service continues |
 | **Stop Backup Service and Quit…** | Stops the local service when no job is active |
 | **Check for Updates…** | Checks successful GitHub builds for a newer compatible version and offers its exact installer link |
 | **Automatically check for updates** | Once daily while Pi Vault is open; toggle off to disable public GitHub update checks |
 | **Menu bar icon** | Shows active backup or SD restoration progress, queue, due runs, failures and update availability; click to reopen the dashboard |
 
-Close the window to keep the menu bar icon visible; quitting the full app leaves the backup service running but removes the icon. With Start backups at login enabled, both start when you log in. You do not need a Terminal window open for normal backups.
+Close the window to keep the menu bar icon visible; quitting the full app leaves the backup service running but removes the icon. With Launch Pi Vault at login enabled, both start when you log in. You do not need a Terminal window open for normal backups.
 
 Update checks only read the public GitHub repository metadata (no backup data, keys or Pi addresses). Installer download uses GitHub's signed-in browser session. Installation remains explicit because the beta is not notarized. Finish jobs, stop the service, verify the DMG and replace the app. If an older version from the same installation path is running, the native app gracefully requests shutdown; it refuses to interrupt active jobs or stop unrelated installations.
 
@@ -148,7 +148,7 @@ Restore scans Mac and all configured or previously registered NAS shares, with c
 
 The overview shows space used/free for each registered NAS share; shares on the same physical NAS may report the same underlying capacity, so totals are not added together.
 
-**Start minimised at login** controls the background dashboard launch when **Start backups at login** is enabled. It defaults on to preserve the existing behaviour. Manual launches still show the window.
+**Start minimised at login** controls the background dashboard launch when **Launch Pi Vault at login** is enabled. It defaults on to preserve the existing behaviour. Manual launches still show the window.
 
 ## Important limitations and testing
 
@@ -163,6 +163,24 @@ Beta 10 adds Mac + NAS copies, NAS capacity and restore catalogue diagnostics. B
 - [Stable v1.2.1 release (original launcher)](https://github.com/knobby888/PiVault/releases/tag/v1.2.1)
 - [Complete original launcher documentation](https://github.com/knobby888/PiVault/blob/v1.2.1/README.md)
 
-The default branch retains the original v1.2.1 launcher source; the native beta is developed separately. To roll back, finish all jobs, turn off **Start backups at login** and use **Stop Backup Service and Quit…** in the native app. Reopen your original v1.2.1 launcher without deleting your backups, settings or SSH keys. Disable automatic schedules before rolling back to an earlier version that understands daily schedules only. Versions before Beta 5 do not catalogue named images; use Beta 5 or newer to restore them. Do not manually rename images or sidecars.
+The default branch retains the original v1.2.1 launcher source; the native beta is developed separately. To roll back, finish all jobs, turn off **Launch Pi Vault at login** and use **Stop Backup Service and Quit…** in the native app. Reopen your original v1.2.1 launcher without deleting your backups, settings or SSH keys. Disable automatic schedules before rolling back to an earlier version that understands daily schedules only. Versions before Beta 5 do not catalogue named images; use Beta 5 or newer to restore them. Do not manually rename images or sidecars.
 
 Built for local use; Pi Vault does not send backups, settings or passwords to a cloud service. Only optional version checks contact GitHub.
+
+### Restoring to a smaller SD card (Beta 11)
+
+Even two cards labelled 32 GB can differ by tens or hundreds of megabytes.
+Select the verified backup and destination in Restore. If the smaller card
+is eligible, Pi Vault shows the exact shortfall and offers **Safely fit
+compatible backup to this smaller card**. Confirm the erase phrase as usual.
+Pi Vault prepares and verifies a temporary fitted copy before authorizing
+any card write. Normal disk protection and post-write SHA-256 verification
+remain active; the original Mac/NAS backup and its metadata are untouched.
+
+This feature supports standard Raspberry Pi MBR FAT + ext Linux images only.
+It refuses unsupported layouts and filesystem errors that cannot be safely
+repaired, or a root filesystem with too much data to fit. You need sufficient
+local working space for the extracted temporary filesystem and compressed
+fitted copy, even with a NAS backup; a disk-full error aborts before writing.
+The native build includes the necessary ext tools from pinned upstream
+e2fsprogs source. See [MAC_APP.md](MAC_APP.md) for limitations.

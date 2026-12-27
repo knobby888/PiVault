@@ -15,7 +15,7 @@ jobs:
             arch: x86_64
           # Future Apple Silicon support: add macos-15 / arm64 here.
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 20
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
         with:
