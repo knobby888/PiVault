@@ -126,6 +126,16 @@ class NativeTests(unittest.TestCase):
         self.assertEqual(self.request("/api/backup-all", "test-token")[1]["queued"], 0)
         self.assertEqual(self.request("/api/action", "test-token", body={"id":excluded["id"], "action":"backup"})[0], 200)
 
+    def test_nas_connect_requires_token_and_rejects_embedded_credentials(self):
+        with patch.object(app.nas_storage,"connect") as connect:
+            body={"url":"smb://nas.example/Backups"}
+            self.assertEqual(self.request("/api/nas/connect", "wrong", body=body)[0],403)
+            self.assertEqual(self.request("/api/nas/connect", "test-token", "https://evil.invalid", body)[0],403)
+            self.assertEqual(self.request("/api/nas/connect", "test-token", body={"url":"smb://user:pass@nas.example/Backups"})[0],400)
+            connect.assert_not_called()
+            self.assertEqual(self.request("/api/nas/connect","test-token",body=body)[0],200)
+            connect.assert_called_once_with(body["url"])
+
     def test_native_ping_and_legacy_dashboard(self):
         code, data = self.request("/api/native/ping")
         self.assertEqual(code, 200)

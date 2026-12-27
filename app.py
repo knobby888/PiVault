@@ -25,6 +25,7 @@ import uuid
 import unicodedata
 import webbrowser
 from restore import Restore
+import nas_storage
 
 BASE = Path(__file__).resolve().parent
 STATE_DIR = Path(os.environ.get("PIVAULT_STATE_DIR", "~/Library/Application Support/Pi Vault")).expanduser().resolve()
@@ -147,7 +148,7 @@ def atomic_json(path, data):
             json.dump(data, f, indent=2)
             f.flush()
             os.fsync(f.fileno())
-        os.replace(tmp, path)
+        tmp.replace(path)
     finally:
         tmp.unlink(missing_ok=True)
 
@@ -211,6 +212,9 @@ def remote_info(device, stop=None):
         proc.stderr.close()
 
 
+def free_space(folder):
+    return folder.free() if isinstance(folder, nas_storage.ShareFolder) else shutil.disk_usage(folder).free
+
 def read_image(device, target, total, update, stop, reserve_dir):
     """SSH stdout is raw bytes; do not allocate a tty. Verify exit status and byte count."""
     start = time.monotonic()
@@ -251,8 +255,8 @@ def read_image(device, target, total, update, stop, reserve_dir):
                             gz.write(chunk)
                             last_read = time.monotonic()
                             if count - last_space >= 64 * BUFFER:
-                                if shutil.disk_usage(reserve_dir).free < MIN_FREE:
-                                    raise RuntimeError("Mac backup disk has less than 1 GiB free; stopping safely")
+                                if free_space(reserve_dir) < MIN_FREE:
+                                    raise RuntimeError("Backup destination has less than 1 GiB free; stopping safely")
                                 last_space = count
                             if last_read - last_update >= 0.5:
                                 update("Imaging", count, total, count / max(last_read - start, .01))
@@ -291,7 +295,7 @@ def verify_image(path, total, expected, update, stop):
     last = start
     digest = hashlib.sha256()
     count = 0
-    with gzip.open(path, "rb") as file:
+    with path.open("rb") as source, gzip.GzipFile(fileobj=source, mode="rb") as file:
         while True:
             if stop.is_set():
                 raise Cancelled("Verification cancelled")
@@ -343,6 +347,18 @@ def validate_device(raw, old=None):
         raise ValueError("Include in Back up all must be on or off.")
     d = dict(old or {})
     d["include_in_backup_all"] = include_in_backup_all
+    destination = raw.get("destination", (old or {}).get("destination", "local"))
+    if destination not in ("local", "nas"):
+        raise ValueError("Choose local Mac storage or NAS.")
+    if destination == "nas":
+        url = nas_storage.canonical_url(raw.get("nas_url", (old or {}).get("nas_url", "")))
+        history = list((old or {}).get("nas_history", []))
+        if url not in history:
+            if len(history) >= 16:
+                raise ValueError("Too many NAS destinations registered for this Pi.")
+            history.append(url)
+        d.update(nas_url=url, nas_history=history)
+    d["destination"] = destination
     d.update(name=name, host=host, user=user, port=port, keep=keep,
              time=schedule, enabled=raw.get("enabled") is True, frequency=frequency,
              weekday=weekday, month_day=month_day)
@@ -371,6 +387,7 @@ class Manager:
         if not isinstance(self.devices, list) or any(not ID_RE.fullmatch(d.get("id","")) for d in self.devices):
             raise ValueError("Invalid configuration. Review devices.json.")
         self.jobs = {}
+        self.nas_reconnect = {}
         self.q = queue.Queue()
         self.restore = Restore(self)
         self.migrate_schedules()
@@ -463,10 +480,52 @@ class Manager:
             raise ValueError("Invalid device ID")
         return self.backup_dir / device["id"]
 
-    def backups(self, device):
-        folder = self.folder(device)
+    def destination(self, device):
+        return device.get("nas_url") if device.get("destination") == "nas" else "local"
+
+    def locations(self, device):
+        return ["local", *device.get("nas_history", [])]
+
+    @contextlib.contextmanager
+    def open_backup_folder(self, device, location, create=False):
+        if location not in self.locations(device):
+            raise ValueError("Unknown backup destination for this Pi.")
+        if location == "local":
+            self.check_storage()
+            folder = self.folder(device)
+            if create:
+                folder.mkdir(mode=0o700, exist_ok=True)
+            if folder.is_symlink() or folder.resolve().parent != self.backup_dir.resolve():
+                raise RuntimeError("Backup folder is not trusted.")
+            yield folder
+        else:
+            with nas_storage.ShareFolder(location, device["id"], create=create) as folder:
+                yield folder
+
+    def request_nas_connection(self, url, automatic=False):
+        url = nas_storage.canonical_url(url)
+        with self.lock:
+            current = time.monotonic()
+            if automatic and current - self.nas_reconnect.get(url, -600) < 300:
+                return
+            self.nas_reconnect[url] = current
+        nas_storage.connect(url)
+
+    def destination_status(self, device):
+        location = self.destination(device)
+        try:
+            if location == "local":
+                self.check_storage()
+                root = self.backup_dir
+            else:
+                root = nas_storage.mount_root(location)
+            return {"location":location, "online":True, "free":shutil.disk_usage(root).free}
+        except (OSError, RuntimeError, ValueError):
+            return {"location":location, "online":False, "free":None}
+
+    def folder_records(self, device, folder, location):
         found = []
-        if not folder.exists():
+        if location == "local" and not folder.is_dir():
             return found
         for p in folder.glob("*.img.gz.json"):
             try:
@@ -481,10 +540,31 @@ class Manager:
                     and image.stat().st_size == meta["compressed_bytes"]):
                     # Catalogue-only field for legacy dates and mixed-format sorting.
                     # Never rewrite older sidecars or image files.
-                    found.append({**meta, "started_at": backup_file_time(name).isoformat(timespec="microseconds")})
+                    found.append({**meta, "location": location, "path": str((folder if location == "local" else folder.path) / name),
+                                  "started_at": backup_file_time(name).isoformat(timespec="microseconds")})
             except (OSError, ValueError, KeyError, TypeError):
                 continue
         return sorted(found, key=lambda m: (m["started_at"], m["file"]), reverse=True)
+
+    def backups(self, device, location=None):
+        found = []
+        for where in [location] if location is not None else self.locations(device):
+            try:
+                with self.open_backup_folder(device, where) as folder:
+                    found.extend(self.folder_records(device, folder, where))
+            except (OSError, RuntimeError, ValueError):
+                continue  # Disconnected locations remain registered and are never pruned.
+        return sorted(found, key=lambda m: (m["started_at"], m["file"], m["location"]), reverse=True)
+
+    def source_path(self, device, meta):
+        location = meta.get("location", "local")
+        if not STAMP_RE.fullmatch(meta["file"]):
+            raise ValueError("Invalid backup filename.")
+        with self.open_backup_folder(device, location) as folder:
+            image = folder / meta["file"]
+            if image.is_symlink() or not image.is_file():
+                raise ValueError("Backup no longer available.")
+            return (folder if location == "local" else folder.path) / meta["file"]
 
     def snapshot(self):
         with self.lock:
@@ -492,7 +572,7 @@ class Manager:
             for d in self.devices:
                 backups = self.backups(d)
                 j = self.jobs.get(d["id"])
-                devices.append({**d, "include_in_backup_all": d.get("include_in_backup_all", True), "schedule": schedule_status(d, local_now()), "backups": backups, "folder": str(self.folder(d)),
+                devices.append({**d, "include_in_backup_all": d.get("include_in_backup_all", True), "schedule": schedule_status(d, local_now()), "backups": backups, "folder": str(self.folder(d)), "destination_status": self.destination_status(d),
                                 "job": {k:v for k,v in j.items() if k != "stop"} if j else None})
             try:
                 self.check_storage()
@@ -511,7 +591,7 @@ class Manager:
             if old and self.is_active(identity):
                 raise ValueError("Cancel or wait for the active job before editing.")
             d = validate_device(raw, old)
-            if old and self.backups(old) and any(d[k] != old[k] for k in ("host","user","port")):
+            if old and (old.get("nas_history") or self.backups(old)) and any(d[k] != old[k] for k in ("host","user","port")):
                 raise ValueError("Connection details cannot change once images exist. Add a new Pi to preserve separate backup histories.")
             if any(x["id"] != d["id"] and (x["host"],x["user"],x["port"]) == (d["host"],d["user"],d["port"]) for x in self.devices):
                 raise ValueError("This SSH connection is already registered.")
@@ -582,49 +662,57 @@ class Manager:
                 message = "Stopping safely; waiting for current I/O and deleting incomplete data."
             job.update(stage=stage, done=done, total=total, speed=speed, message=message)
 
-    def cleanup_interrupted_backups(self):
-        """Remove only abandoned Pi Vault partials in registered device folders.
-
-        Called before the worker starts, while the production instance lock is held.
-        Never remove finished images, orphaned final images, or arbitrary files.
-        """
+    def cleanup_folder(self, device, folder):
+        """Remove only app-owned incomplete images, with destination pinned."""
         try:
-            self.check_storage()
-        except (OSError, RuntimeError):
-            return
-        for device in self.devices:
-            folder = self.folder(device)
-            if folder.is_symlink() or not folder.is_dir():
-                continue
-            try:
-                for partial in folder.glob("*.img.gz.partial"):
-                    try:
-                        name = partial.name[:-len(".partial")]
-                        backup_file_time(name)
-                        if partial.is_symlink() or not partial.is_file():
-                            continue
-                        # A matching final image or sidecar is unusual; preserve all
-                        # files in this case rather than guessing which is valid.
-                        if (folder / name).exists() or (folder / (name + ".json")).exists():
-                            continue
-                        self.check_storage()
-                        partial.unlink()
-                        self.log(device, "Interrupted", "Removed incomplete backup: " + partial.name)
-                    except (OSError, RuntimeError) as exc:
-                        self.log(device, "Cleanup warning", str(exc))
-                    except ValueError:
+            for partial in folder.glob("*.img.gz.partial"):
+                try:
+                    name = partial.name[:-len(".partial")]
+                    backup_file_time(name)
+                    if partial.is_symlink() or not partial.is_file():
                         continue
-            except OSError as exc:
-                self.log(device, "Cleanup warning", str(exc))
+                    if (folder / name).exists() or (folder / (name + ".json")).exists():
+                        continue
+                    if isinstance(folder, Path):
+                        self.check_storage()
+                    partial.unlink()
+                    self.log(device, "Interrupted", "Removed incomplete backup: " + partial.name)
+                except (OSError, RuntimeError) as exc:
+                    self.log(device, "Cleanup warning", str(exc))
+                except ValueError:
+                    continue
+        except (OSError, RuntimeError) as exc:
+            self.log(device, "Cleanup warning", str(exc))
 
-    def prune(self, device):
-        warnings = []
-        for meta in self.backups(device)[device["keep"]:]:
-            path = self.folder(device) / meta["file"]
+    def cleanup_interrupted_backups(self):
+        for device in self.devices:
+            for location in self.locations(device):
+                try:
+                    with self.open_backup_folder(device, location) as folder:
+                        if isinstance(folder, Path) and not folder.is_dir():
+                            continue
+                        self.cleanup_folder(device, folder)
+                except (OSError, RuntimeError, ValueError):
+                    continue
+
+    def prune(self, device, folder=None, location=None):
+        """Retention applies only to the destination of the successful backup."""
+        location = self.destination(device) if location is None else location
+        if folder is None:
             try:
+                with self.open_backup_folder(device, location) as opened:
+                    return self.prune(device, opened, location)
+            except (OSError, RuntimeError, ValueError) as exc:
+                return [str(exc)]
+        warnings = []
+        for meta in self.folder_records(device, folder, location)[device["keep"]:]:
+            path = folder / meta["file"]
+            try:
+                if isinstance(folder, Path):
+                    self.check_storage()
                 path.unlink()
                 path.with_name(path.name+".json").unlink()
-            except OSError as exc:
+            except (OSError, RuntimeError) as exc:
                 warnings.append(str(exc))
         return warnings
 
@@ -648,6 +736,8 @@ class Manager:
             kind, stop = job["kind"], job["stop"]
         tmp = None
         caf = None
+        storage = contextlib.ExitStack()
+        location = self.destination(device)
         update = lambda stage, done=0, total=0, speed=0: self.update(identity, stage, done,total,speed)
         try:
             if stop.is_set():
@@ -666,11 +756,21 @@ class Manager:
                     self.log(device,"Complete",f"Connection test passed · {info['disk']}")
                     self.update(identity, "Complete",message=f"Connected · {info['disk']} · {info['bytes']:,} bytes")
                 return
-            self.check_storage()
-            if shutil.disk_usage(self.backup_dir).free < MIN_FREE * 2:
-                raise RuntimeError("Not enough free space to start (at least 2 GiB required)")
-            folder = self.folder(device)
-            folder.mkdir(mode=0o700,exist_ok=True)
+            try:
+                folder = storage.enter_context(self.open_backup_folder(device, location, create=True))
+            except (OSError, RuntimeError) as exc:
+                if location != "local":
+                    # Finder reconnects with saved Keychain credentials if available.
+                    # Never create a substitute directory or fall back to the Mac.
+                    with contextlib.suppress(OSError, RuntimeError, ValueError):
+                        self.request_nas_connection(location, automatic=True)
+                    raise RuntimeError("NAS destination unavailable; reconnect in Finder and retry: " + str(exc)) from exc
+                raise
+            if free_space(folder) < MIN_FREE * 2:
+                raise RuntimeError("Not enough free space on the selected destination (at least 2 GiB required)")
+            # Clean up a previously interrupted NAS job after a successful reconnect.
+            if location != "local":
+                self.cleanup_folder(device, folder)
             path = folder / backup_filename(device["name"])
             # Refuse even a very unlikely collision, including an orphaned sidecar.
             if any(candidate.exists() or candidate.is_symlink() for candidate in
@@ -693,10 +793,10 @@ class Manager:
                     "disk":info["disk"], "raw_bytes":info["bytes"], "compressed_bytes":tmp.stat().st_size,
                     "sha256_uncompressed":digest, "verified":True, "method":"non-atomic live disk image"}
             # A crash between these writes leaves an unlisted image, never an assumed success.
-            os.replace(tmp,path)
+            tmp.replace(path)
             tmp = None
             atomic_json(path.with_name(path.name+".json"),meta)
-            warnings = self.prune(device)
+            warnings = self.prune(device, folder, location)
             msg = "Image saved and SHA-256 verified."
             if warnings:
                 msg += " Retention warning: "+"; ".join(warnings)
@@ -715,7 +815,8 @@ class Manager:
             # shut down or start another job while partial deletion is pending.
             if tmp:
                 try:
-                    self.check_storage()
+                    if location == "local":
+                        self.check_storage()
                     tmp.unlink(missing_ok=True)
                 except (OSError, RuntimeError) as exc:
                     message += "; incomplete file cleanup deferred: " + str(exc)
@@ -736,10 +837,12 @@ class Manager:
         finally:
             if tmp:
                 try:
-                    self.check_storage()
+                    if location == "local":
+                        self.check_storage()
                     tmp.unlink(missing_ok=True)
                 except (OSError, RuntimeError) as exc:
                     self.log(device, "Cleanup warning", "Could not remove incomplete backup: " + str(exc))
+            storage.close()
             if caf:
                 caf.terminate()
                 with contextlib.suppress(subprocess.TimeoutExpired):
@@ -772,7 +875,7 @@ class Manager:
                     continue
                 # A crash after a verified sidecar was written but before schedule
                 # bookkeeping must not create another full image on restart.
-                latest = self.backups(d)
+                latest = self.backups(d, self.destination(d))
                 if latest:
                     try:
                         completed = local_datetime(latest[0]["created"])
@@ -841,6 +944,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 raise ValueError("Invalid request")
             if self.path == "/api/device":
                 self.server.manager.upsert(raw)
+            elif self.path == "/api/nas/connect":
+                self.server.manager.request_nas_connection(raw.get("url"))
             elif self.path == "/api/backup-all":
                 self.respond(200, {"ok": True, "queued": self.server.manager.backup_all()}); return
             elif self.path == "/api/action":

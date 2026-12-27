@@ -10,7 +10,7 @@ case "$arch" in
  x86_64) triple=x86_64; digest=869e0b30959beccc616ce14907439f4d0b3170c5830a2362dade07f07b0ed3b8 ;;
  *) echo "Unsupported Mac architecture."; exit 1 ;;
 esac
-version=2.0.0-beta.8
+version=2.0.0-beta.9
 pyver=3.12.15
 date=20261021
 archive="cpython-${pyver}+${date}-${triple}-apple-darwin-install_only.tar.gz"
@@ -27,7 +27,7 @@ tar -xzf "$temp/python.tar.gz" -C "$resources"
 py="$resources/python/bin/python3"
 test -x "$py"
 "$py" -I -c 'import sys; assert sys.version_info[:3] == (3, 12, 15); print(sys.version)'
-for f in app.py restore.py app.js index.html styles.css pi-setup.sh "Connect a Raspberry Pi.command" README.md native_backend.py native_service.py native_updates.py MAC_APP.md; do
+for f in app.py nas_storage.py restore.py app.js index.html styles.css pi-setup.sh "Connect a Raspberry Pi.command" README.md native_backend.py native_service.py native_updates.py MAC_APP.md; do
   cp "$f" "$resources/Engine/"
 done
 chmod +x "$resources/Engine/"*.command "$resources/Engine/pi-setup.sh"
@@ -71,7 +71,7 @@ assert checked >= 2, "Expected native app and embedded Python Mach-O binaries"
 print(f"Verified {checked} Mach-O binaries target macOS 11.0 or earlier ({arch}).")
 PYCOMPAT
 # Test the exact bundled runtime before sealing it.
-PYTHONDONTWRITEBYTECODE=1 "$py" -m unittest -v test_app test_restore test_native test_updates
+PYTHONDONTWRITEBYTECODE=1 "$py" -m unittest -v test_app test_restore test_native test_updates test_nas
 "$py" -I -m compileall -q "$resources/python/lib/python3.12"
 # Ad-hoc signing is free: it is NOT Developer ID or notarization.
 while IFS= read -r -d '' f; do

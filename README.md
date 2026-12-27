@@ -8,7 +8,7 @@ Pi Vault is a local-only macOS backup manager. It streams full-disk images over 
 
 | | Current Mac app |
 |---|---|
-| Version | **2.0.0 Beta 8** |
+| Version | **2.0.0 Beta 9** |
 | Mac | Intel (x86_64) |
 | macOS | Big Sur 11.0 or newer, including 11.7.11 |
 | Installer | Drag-and-drop DMG inside a ZIP |
@@ -17,7 +17,7 @@ Pi Vault is a local-only macOS backup manager. It streams full-disk images over 
 
 **[Download the latest successful Pi Vault Intel Mac build](https://github.com/knobby888/PiVault/actions/workflows/mac-beta.yml)**
 
-Sign in to GitHub, choose the latest successful build of Beta 8 or newer, scroll down to **Artifacts**, and select **PiVault-Mac-beta-x86_64**. The ZIP contains the versioned DMG and its SHA-256 checksum. The [previous Beta 6 installer](https://github.com/knobby888/PiVault/actions/runs/51744955276/artifacts/17832516992) remains available as a fallback. Do not install an unfinished or failed build.
+Sign in to GitHub, choose the latest successful build of Beta 9 or newer, scroll down to **Artifacts**, and select **PiVault-Mac-beta-x86_64**. The ZIP contains the versioned DMG and its SHA-256 checksum. The [previous Beta 6 installer](https://github.com/knobby888/PiVault/actions/runs/51744955276/artifacts/17832516992) remains available as a fallback. Do not install an unfinished or failed build.
 
 For future versions, see [Mac app builds](https://github.com/knobby888/PiVault/actions/workflows/mac-beta.yml). Choose a successful build on the `mac-app-beta` branch and download its Intel artifact. GitHub Actions artifacts have a retention period and can expire. Apple Silicon is not currently built automatically.
 
@@ -29,7 +29,7 @@ The native app is ad-hoc signed, not Apple Developer ID signed or notarized. No 
 2. Stop the old version:
    - For the v2 beta, choose **Pi Vault → Stop Backup Service and Quit…**. Keep your start-at-login preference if you want it to remain enabled.
    - For v1.2.1, double-click **Remove Background Service.command** if you installed its background service. Otherwise press Control-C in the old dashboard's Terminal window after jobs finish.
-3. Unzip the downloaded ZIP, then double-click the `PiVault-2.0.0-beta.8-x86_64.dmg` file.
+3. Unzip the downloaded ZIP, then double-click the `PiVault-2.0.0-beta.9-x86_64.dmg` file.
 4. Drag **Pi Vault.app** into **Applications**. If upgrading, replace the existing Pi Vault app. Eject the disk image.
 5. Open Pi Vault from Applications; optionally drag its icon to your Dock for easy access.
 6. If macOS reports an unidentified developer, first verify the download. On Big Sur, the per-app approval is in **System Preferences → Security & Privacy → General → Open Anyway**, if offered. Do not disable Gatekeeper or SIP. Do not open software that macOS identifies as malicious.
@@ -74,6 +74,19 @@ The setup installs a dedicated restricted SSH key, two root-owned backup helpers
 - The next due date persists across restarts. If the Mac or Pi is unavailable, one catch-up backup runs once the service is available; failed attempts retry every 15 minutes. A verified manual backup after the due time satisfies that run. Cancelling a due backup skips that occurrence only.
 - Existing daily schedules and times are retained. The dashboard shows the next due backup or retry time.
 - Keep your Mac awake and on the local network during jobs. Pi Vault attempts to prevent idle sleep during imaging and verification but cannot wake a sleeping or powered-off Mac. Closing the laptop lid can interrupt a job.
+
+### Back up to a local NAS (SMB)
+
+1. Create a dedicated SMB share on your NAS and grant your Mac account read/write access. Use a protected share, not guest access.
+2. On your Mac, open Finder → Go → Connect to Server. Enter the share address, e.g. `smb://nas.local/Backups`. Sign in with your NAS credentials and choose to remember them in Keychain.
+3. In Pi Vault, select **Edit** on the Pi, set **Backup destination → Local NAS (SMB share)**, enter the same share address and click **Save Raspberry Pi**. The **Connect NAS in Finder** button can open the same connection. No username/password belongs in the URL.
+4. The overview shows the selected destination, connection status and available NAS space. Click **Back up now** to test. Images and verification sidecars are archived under `PiVault/<device ID>/` on the selected share.
+
+- Pi Vault only writes to a uniquely mounted SMB share matching its configured address. A disconnect fails safely; no local fallback or local mount directory is created. If Finder can reconnect with Keychain credentials, scheduled retries catch up automatically. If macOS prompts for credentials, sign in before retrying. The generic scheduler retains its 15-minute retry interval.
+- Existing Mac images and images on previously configured shares remain in the history and restore list whenever those locations are available. Switching destination does not move or delete files. Retention applies separately to the selected destination after successful verification; disconnected or inactive destinations are not pruned.
+- Select an available NAS image in Restore as usual. Keep the NAS mounted throughout verification, SD writing and read-back; network loss can leave the destination SD card incomplete. The same strict removable-disk checks remain in force.
+- Pi Vault does not store NAS passwords. Finder/Keychain manages authentication. The app does not encrypt disk images; secure the NAS and restrict access. Use only one Pi Vault writer per device folder.
+- This is beta functionality. Test with a spare card and a non-critical Pi before relying on NAS restores. SMB mounting and the native SD writer require testing on your actual Mac/NAS.
 
 ### Background service
 
@@ -120,7 +133,7 @@ Backups contain the entire Pi disk, including credentials and databases; they ar
 
 ## Troubleshooting
 
-- **The app requires macOS 12:** you have the older Beta 1 installer. Download Beta 8 or later above, which targets macOS 11.
+- **The app requires macOS 12:** you have the older Beta 1 installer. Download Beta 9 or later above, which targets macOS 11.
 - **Pi Vault cannot start / port 8765 busy:** finish current jobs and stop the old Pi Vault service before launching the new app. Do not force-stop during a restore.
 - **SSH connection failed:** check the IP, username, port, SSH service and VLAN/firewall configuration. Re-run the Pi setup menu if needed.
 - **SSH host key changed:** verify the Pi's actual fingerprint over a trusted path before updating the Mac's known-hosts entry. Never disable strict host verification.
@@ -131,7 +144,7 @@ Backups contain the entire Pi disk, including credentials and databases; they ar
 
 Live full-disk backups are **not atomic filesystem snapshots**. SHA-256 verifies the captured bytes, not that databases or filesystems were consistent while the Pi was running. Retain application-specific exports (for example, Homebridge, Pi-hole and Docker database backups) as well. Always test a spare SD card before relying on a backup for disaster recovery.
 
-Beta 8 adds per-Pi inclusion in Back up all. Beta 7 added Show Backup in Finder to the Beta 6 overview; backup, restore, retention and cancellation routines are unchanged. Automated tests cover the Finder request and existing behaviour. The Intel installer build checks Mach-O deployment targets, bundled runtime, DMG and checksum. Actual native app behaviour on Big Sur hardware still needs to be validated. The image format and protected SD-card writer remain compatible; SSH cancellation is now responsive.
+Beta 9 adds per-Pi SMB NAS destinations and destination-specific retention, with no silent local fallback. Beta 8 added per-Pi inclusion in Back up all. Beta 7 added Show Backup in Finder to the Beta 6 overview. Automated tests cover the Finder request and existing behaviour. The Intel installer build checks Mach-O deployment targets, bundled runtime, DMG and checksum. Actual native app behaviour on Big Sur hardware still needs to be validated. The image format and protected SD-card writer remain compatible; SSH cancellation is now responsive.
 
 ## Source, legacy version and rollback
 

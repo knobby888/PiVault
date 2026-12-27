@@ -28,8 +28,8 @@
     <div class="stats">
       <div class="stat"><div class="stat-label">Registered Pis <span>▣</span></div><strong id="stat-pis">—</strong><small id="stat-active">No active jobs</small></div>
       <div class="stat"><div class="stat-label">Verified images <span>✓</span></div><strong id="stat-images">—</strong><small>Integrity checked on creation</small></div>
-      <div class="stat"><div class="stat-label">Backup storage <span>▤</span></div><strong id="stat-storage">—</strong><small>Tracked compressed images</small></div>
-      <div class="stat"><div class="stat-label">Available disk space <span>◔</span></div><strong id="stat-free">—</strong><div class="storagebar"><div id="disk-bar"></div></div><small id="disk-caption">Mac backup volume</small></div>
+      <div class="stat"><div class="stat-label">Backup storage <span>▤</span></div><strong id="stat-storage">—</strong><small>Verified images on connected storage</small></div>
+      <div class="stat"><div class="stat-label">Available disk space <span>◔</span></div><strong id="stat-free">—</strong><div class="storagebar"><div id="disk-bar"></div></div><small id="disk-caption">Mac backup volume (NAS space shown per Pi)</small></div>
     </div>
     <div class="section-heading"><div><h2>Raspberry Pis</h2><p>Back up one Pi at a time while your services keep running.</p></div><button id="backup-all" class="secondary">Back up all</button></div>
     <div id="devices" class="devices" aria-live="polite"></div>
@@ -175,7 +175,7 @@
       </ol>
     </div>
 
-    <div class="panel setup-panel"><h2>Backup location</h2><p>Images are stored locally on your Mac. Each registered Pi gets its own folder.</p><div class="path" id="storage-path">Loading…</div><p>Use Finder → Go → Go to Folder to open a path. Do not delete image sidecar JSON files if you want their backups listed here.</p></div>
+    <div class="panel setup-panel"><h2>Backup location</h2><p>Choose Mac storage or a local SMB NAS share separately for each Pi in Edit. The default Mac storage location is below. NAS images are saved in the PiVault folder on the selected share.</p><div class="path" id="storage-path">Loading…</div><p>Use Finder → Go → Go to Folder to open a path. Do not delete image sidecar JSON files if you want their backups listed here.</p></div>
     <div class="panel setup-panel"><h2>Restore a Pi</h2><p>Use the new <strong>Restore</strong> tab for guided card detection, authorization, writing and full read-back verification. The manual Raspberry Pi Imager method below remains available.</p><ol><li>Find the desired <code>.img.gz</code> and its <code>.json</code> sidecar in Backup history.</li><li>Decompress a copy of the image with <code>gzip -dc</code> in Terminal; allow room for the original disk size.</li><li>Open Raspberry Pi Imager, choose <strong>Use custom</strong> and select the decompressed <code>.img</code>.</li><li>Write it to a blank SD card at least as large in actual bytes as the original disk. Double-check the destination: writing erases it.</li><li>Try the recovered card on a spare Pi or with the original Pi disconnected to avoid duplicate identities.</li></ol><p>See the included README for exact commands, scheduled backup setup and limitations.</p></div>
   </section>
   <footer>Pi Vault v2.0 beta 7 <span>•</span> No cloud services <span>•</span> Local SSH backups</footer>
@@ -189,6 +189,12 @@
     <label>IP address or hostname<input name="host" required placeholder="192.168.0.100 or raspberrypi.local"></label>
     <div class="form-row"><label>SSH username<input name="user" required placeholder="pi"></label><label>SSH port<input name="port" type="number" min="1" max="65535" required value="22"></label></div>
     <div class="form-divider"></div>
+    <label>Backup destination<select name="destination"><option value="local">Mac storage</option><option value="nas">Local NAS (SMB share)</option></select></label>
+    <div id="nas-fields" class="schedule-fields" hidden>
+      <label>NAS share address<input name="nas_url" placeholder="smb://nas.local/Backups" maxlength="1024"><small>One share only. Do not enter a username or password in the address.</small></label>
+      <button id="nas-connect" type="button" class="secondary">Connect NAS in Finder</button>
+      <p class="form-help">Choose Remember this password in Keychain in Finder. Pi Vault checks the mounted share before writing and never falls back to local storage.</p>
+    </div>
     <label class="switch-label"><input type="checkbox" name="include_in_backup_all" checked><span><b>Include in Back up all</b><small>Turn off to skip this Pi when using Back up all. Individual and scheduled backups still work.</small></span></label>
     <label class="switch-label"><input type="checkbox" name="enabled"><span><b>Automatic backups</b><small>Catch up missed schedules when your Mac and Pi are available.</small></span></label>
     <div id="schedule-fields" class="schedule-fields">

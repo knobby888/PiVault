@@ -10,7 +10,7 @@ import threading
 from pathlib import Path
 import app
 
-VERSION = "2.0.0-beta.8"
+VERSION = "2.0.0-beta.9"
 
 
 class NativeManager(app.Manager):
@@ -22,17 +22,11 @@ class NativeManager(app.Manager):
             raise ValueError("Show Backup in Finder is available on macOS only.")
         if not isinstance(identity, str) or not app.ID_RE.fullmatch(identity):
             raise ValueError("Invalid Raspberry Pi ID.")
-        self.check_storage()
         device = self.get(identity)
-        folder = self.folder(device)
-        if folder.is_symlink() or folder.resolve().parent != self.backup_dir.resolve():
-            raise ValueError("Backup folder is not a trusted device folder.")
         backups = self.backups(device)
         if not backups:
             raise ValueError("No verified backup found for this Raspberry Pi.")
-        image = folder / backups[0]["file"]
-        if image.is_symlink() or not image.is_file():
-            raise ValueError("Backup is no longer available. Refresh and try again.")
+        image = self.source_path(device, backups[0])
         # The user-level launch agent belongs to the logged-in GUI session.
         # Pass an absolute path as a separate argument; never open the image
         # itself, invoke a shell, or request administrator privileges.

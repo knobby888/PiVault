@@ -82,12 +82,39 @@ def eligible(info, registry, identifier, protected):
     return {"id":identifier, "registry":str(rid), "size":capacity, "block":block,
             "name":str(info.get("MediaName") or registry.get("IORegistryEntryName") or "Removable media")[:120]}
 
+def confirmed_smb_path(path, df_line):
+    """Independently verify SMB mount identity in the privileged writer."""
+    if not df_line.startswith("//"):
+        return False
+    try:
+        resolved = Path(path).resolve(strict=True)
+        for line in run("/sbin/mount").decode().splitlines():
+            match = re.fullmatch(r"(//.*?) on (/Volumes/[^/]+) \(smbfs(?:,.*)?\)", line)
+            if not match:
+                continue
+            source, raw_root = match.groups()
+            root = Path(raw_root)
+            if (not df_line.startswith(source + " ") or root.is_symlink()
+                    or not root.is_mount() or root not in resolved.parents):
+                continue
+            if (resolved.stat().st_dev == root.stat().st_dev
+                    and root.stat().st_dev != root.parent.stat().st_dev):
+                return True
+    except (OSError, ValueError, UnicodeError, subprocess.SubprocessError):
+        return False
+    return False
+
 def protected_paths(paths):
     protected = apfs_disks()
     for path in paths:
         line = run("/bin/df", "-P", str(path)).decode().strip().splitlines()[-1]
         dev = line.split()[0]
         if not re.fullmatch(r"/dev/disk[0-9]+(?:s[0-9]+)*", dev):
+            # SMB shares do not correspond to a local physical disk. Skip
+            # only a path on a positively identified macOS SMB mount, never
+            # an unknown filesystem. Local disk protections stay unchanged.
+            if confirmed_smb_path(path, line):
+                continue
             raise ValueError("Cannot safely identify the filesystem containing "+str(path))
         info = diskutil("info", "-plist", dev)
         parent = info.get("ParentWholeDisk")
@@ -307,14 +334,14 @@ class Restore:
             if self.status().get("stage")=="Awaiting authorization" or any(self.m.is_active(d["id"]) for d in self.m.devices):
                 raise ValueError("Finish all backup or restore jobs first.")
             device=self.m.get(body["device"])
-            meta=next((b for b in self.m.backups(device) if b["file"]==body["file"]),None)
+            meta=next((b for b in self.m.backups(device) if b["file"]==body["file"] and b.get("location","local")==body.get("location","local")),None)
             if not meta: raise ValueError("Backup no longer available.")
             disk=next((d for d in self.disks() if d["id"]==body.get("disk") and d["registry"]==body.get("registry")),None)
             if not disk: raise ValueError("Card changed or is not eligible. Scan again.")
             if body.get("confirm")!="ERASE "+disk["id"]: raise ValueError("Type the exact erase confirmation.")
             req={"job":uuid.uuid4().hex,"disk":disk,"bytes":meta["raw_bytes"],
                  "sha256":meta["sha256_uncompressed"],"compressed":meta["compressed_bytes"],
-                 "image":str(self.m.folder(device)/meta["file"]),"state":str(self.m.state_dir),
+                 "image":str(self.m.source_path(device,meta)),"state":str(self.m.state_dir),
                  "expiry":time.time()+1200}
             valid_request(req)
             atomic(self.request,req)
