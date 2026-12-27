@@ -57,7 +57,7 @@ mkdir -p "$resources/Engine/e2fsprogs" "$resources/ThirdPartySources"
 cp "$temp/e2build/e2fsck/e2fsck" "$temp/e2build/resize/resize2fs" "$resources/Engine/e2fsprogs/"
 # Distribute corresponding upstream source and licenses alongside the tools.
 cp "$temp/$e2archive" "$resources/ThirdPartySources/"
-cp "$temp/e2fsprogs-$e2ver/COPYING" "$resources/ThirdPartySources/e2fsprogs-COPYING"
+cp "$temp/e2fsprogs-$e2ver/NOTICE" "$resources/ThirdPartySources/e2fsprogs-NOTICE"
 for f in "$resources/Engine/e2fsprogs/"*; do
   # The tools must not depend on runner-only third party shared libraries.
   /usr/bin/otool -L "$f"
