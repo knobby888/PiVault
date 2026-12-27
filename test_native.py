@@ -1,5 +1,7 @@
 import datetime as dt
 import http.server
+import gzip
+import hashlib
 import json
 from pathlib import Path
 import tempfile
@@ -52,10 +54,11 @@ class NativeTests(unittest.TestCase):
         folder = self.manager.folder(device)
         folder.mkdir(exist_ok=True)
         path = folder / filename
-        path.write_bytes(b"test image")
+        path.write_bytes(gzip.compress(b"test image"))
         path.with_name(filename + ".json").write_text(json.dumps({
             "device_id": device["id"], "file": filename,
             "verified": verified, "compressed_bytes": path.stat().st_size,
+            "raw_bytes": len(b"test image"), "sha256_uncompressed": hashlib.sha256(b"test image").hexdigest(),
         }))
         return path
 

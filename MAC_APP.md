@@ -1,4 +1,4 @@
-# Pi Vault 2.0 beta 9 — macOS application
+# Pi Vault 2.0 beta 10 — macOS application
 
 **Keep v1.2.1 as your tested recovery option.** The image format and raw-card writer are unchanged; SSH cancellation is improved. The native interface and bundled Python require real Mac
 testing, especially SD-card permissions. Do not erase an original Pi card.
@@ -74,3 +74,11 @@ In Beta 7, **Show Backup in Finder** on each Overview tile highlights the latest
 ## NAS backup destinations (Beta 9)
 
 Select Mac storage or a mounted SMB share per Pi in Edit. Use Finder to connect and save the NAS password in Keychain. Pi Vault refuses to write when the configured share is unavailable, retains the existing backup catalogue, and retries scheduled backups when the share returns. See README for setup and limitations.
+
+## Beta 10
+
+- Edit a Pi to choose Mac, NAS, or Mac + NAS. Dual mode saves and verifies locally first, then queues a verified NAS copy with retries and independent retention.
+- Restore lists all accessible verified images for registered devices, with Mac/NAS filters and unavailable location diagnostics.
+- The overview displays total, used and free space per registered NAS share.
+- **Start minimised at login** controls whether the login-launched dashboard is hidden; manual launches behave normally.
+- Pending local copies can exceed retention until replication succeeds. Test a NAS restore on a spare SD card.

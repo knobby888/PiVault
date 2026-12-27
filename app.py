@@ -46,7 +46,7 @@ STAMP_RE = re.compile(
 HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.-]{0,252}$")
 USER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]{0,62}$")
 TIME_RE = re.compile(r"^(?:[01]\d|2[0-3]):[0-5]\d$")
-ACTIVE = {"Queued", "Connecting", "Imaging", "Verifying", "Checking", "Finishing"}
+ACTIVE = {"Queued", "Connecting", "Imaging", "Verifying", "Checking", "Finishing", "Copying to NAS", "Verifying NAS"}
 SCHEDULE_FREQUENCIES = {"daily", "weekly", "monthly"}
 RETRY_SECONDS = 15 * 60
 
@@ -348,16 +348,27 @@ def validate_device(raw, old=None):
     d = dict(old or {})
     d["include_in_backup_all"] = include_in_backup_all
     destination = raw.get("destination", (old or {}).get("destination", "local"))
-    if destination not in ("local", "nas"):
-        raise ValueError("Choose local Mac storage or NAS.")
-    if destination == "nas":
+    if destination not in ("local", "nas", "both"):
+        raise ValueError("Choose Mac storage, NAS, or both.")
+    if destination in ("nas", "both"):
         url = nas_storage.canonical_url(raw.get("nas_url", (old or {}).get("nas_url", "")))
         history = list((old or {}).get("nas_history", []))
+        previous_url = (old or {}).get("nas_url")
+        if previous_url and previous_url not in history:
+            history.append(previous_url)
         if url not in history:
             if len(history) >= 16:
                 raise ValueError("Too many NAS destinations registered for this Pi.")
             history.append(url)
         d.update(nas_url=url, nas_history=history)
+    if destination == "both":
+        try:
+            nas_keep = int(raw.get("nas_keep", (old or {}).get("nas_keep", keep)))
+        except (ValueError, TypeError):
+            raise ValueError("Invalid NAS retention.")
+        if not 1 <= nas_keep <= 90:
+            raise ValueError("NAS retention must be 1–90.")
+        d["nas_keep"] = nas_keep
     d["destination"] = destination
     d.update(name=name, host=host, user=user, port=port, keep=keep,
              time=schedule, enabled=raw.get("enabled") is True, frequency=frequency,
@@ -484,7 +495,11 @@ class Manager:
         return device.get("nas_url") if device.get("destination") == "nas" else "local"
 
     def locations(self, device):
-        return ["local", *device.get("nas_history", [])]
+        # Always scan Mac storage and every registered share, independent of write mode.
+        urls = list(device.get("nas_history", []))
+        if device.get("nas_url"):
+            urls.append(device["nas_url"])
+        return ["local", *dict.fromkeys(urls)]
 
     @contextlib.contextmanager
     def open_backup_folder(self, device, location, create=False):
@@ -511,23 +526,39 @@ class Manager:
             self.nas_reconnect[url] = current
         nas_storage.connect(url)
 
-    def destination_status(self, device):
-        location = self.destination(device)
+    def location_status(self, location):
         try:
             if location == "local":
                 self.check_storage()
                 root = self.backup_dir
             else:
                 root = nas_storage.mount_root(location)
-            return {"location":location, "online":True, "free":shutil.disk_usage(root).free}
+            disk = shutil.disk_usage(root)
+            return {"location":location, "online":True, "free":disk.free,
+                    "total":disk.total, "used":disk.used, "path":str(root)}
         except (OSError, RuntimeError, ValueError):
-            return {"location":location, "online":False, "free":None}
+            return {"location":location, "online":False, "free":None,
+                    "total":None, "used":None, "path":None}
 
-    def folder_records(self, device, folder, location):
+    def destination_status(self, device):
+        return self.location_status(self.destination(device))
+
+    def folder_records(self, device, folder, location, report=None):
         found = []
-        if location == "local" and not folder.is_dir():
-            return found
-        for p in folder.glob("*.img.gz.json"):
+        if location == "local":
+            try:
+                entries = list(folder.iterdir())
+            except FileNotFoundError:
+                return found
+            # Explicit listing surfaces permission failures; Path.glob can suppress them.
+            sidecars = [p for p in entries if p.name.endswith(".img.gz.json")]
+            if report is not None:
+                report["image_files"] = sum(p.name.endswith(".img.gz") for p in entries)
+        else:
+            sidecars = folder.glob("*.img.gz.json")
+            if report is not None:
+                report["image_files"] = len(folder.glob("*.img.gz"))
+        for p in sidecars:
             try:
                 if p.is_symlink():
                     continue
@@ -536,6 +567,10 @@ class Manager:
                 image = folder / name
                 if (STAMP_RE.fullmatch(name) and meta["device_id"] == device["id"]
                     and meta["file"] == name and meta["verified"] is True
+                    and type(meta["raw_bytes"]) is int and meta["raw_bytes"] > 0
+                    and type(meta["compressed_bytes"]) is int and meta["compressed_bytes"] > 0
+                    and isinstance(meta["sha256_uncompressed"], str)
+                    and re.fullmatch(r"[a-f0-9]{64}", meta["sha256_uncompressed"])
                     and image.is_file() and not image.is_symlink()
                     and image.stat().st_size == meta["compressed_bytes"]):
                     # Catalogue-only field for legacy dates and mixed-format sorting.
@@ -546,15 +581,32 @@ class Manager:
                 continue
         return sorted(found, key=lambda m: (m["started_at"], m["file"]), reverse=True)
 
-    def backups(self, device, location=None):
-        found = []
+    def catalogue(self, device, location=None):
+        found, reports = [], []
         for where in [location] if location is not None else self.locations(device):
+            report = {"location":where, "status":"available", "verified":0, "image_files":0}
             try:
                 with self.open_backup_folder(device, where) as folder:
-                    found.extend(self.folder_records(device, folder, where))
-            except (OSError, RuntimeError, ValueError):
-                continue  # Disconnected locations remain registered and are never pruned.
-        return sorted(found, key=lambda m: (m["started_at"], m["file"], m["location"]), reverse=True)
+                    rows = self.folder_records(device, folder, where, report)
+                    found.extend(rows)
+                    report["verified"] = len(rows)
+            except FileNotFoundError:
+                # A mounted share without this device's folder is simply empty.
+                status = self.location_status(where)
+                report["status"] = "available" if status["online"] else "unavailable"
+            except (OSError, RuntimeError, ValueError) as exc:
+                report.update(status="unavailable", error=str(exc))
+            reports.append(report)
+        return sorted(found, key=lambda m: (m["started_at"], m["file"], m["location"]), reverse=True), reports
+
+    def backups(self, device, location=None):
+        return self.catalogue(device, location)[0]
+
+    def pending_copies(self, device, rows=None):
+        rows = self.backups(device, "local") if rows is None else rows
+        return [b for b in rows if b.get("location") == "local"
+                and b.get("replicate_to") in self.locations(device)[1:]
+                and b.get("replication_complete") is not True]
 
     def source_path(self, device, meta):
         location = meta.get("location", "local")
@@ -569,19 +621,26 @@ class Manager:
     def snapshot(self):
         with self.lock:
             devices = []
+            locations = {where:self.location_status(where) for where in
+                         dict.fromkeys(["local", *(where for d in self.devices for where in self.locations(d))])}
             for d in self.devices:
-                backups = self.backups(d)
+                backups, catalogue = self.catalogue(d)
                 j = self.jobs.get(d["id"])
-                devices.append({**d, "include_in_backup_all": d.get("include_in_backup_all", True), "schedule": schedule_status(d, local_now()), "backups": backups, "folder": str(self.folder(d)), "destination_status": self.destination_status(d),
+                devices.append({**d, "include_in_backup_all": d.get("include_in_backup_all", True), "schedule": schedule_status(d, local_now()), "backups": backups, "folder": str(self.folder(d)), "destination_status": locations[self.destination(d)], "catalogue":catalogue,
+                                "nas_status":locations.get(d.get("nas_url")), "pending_copies":len(self.pending_copies(d, backups)),
                                 "job": {k:v for k,v in j.items() if k != "stop"} if j else None})
+            unknown = 0
             try:
                 self.check_storage()
                 disk = shutil.disk_usage(self.backup_dir)
                 total, free = disk.total, disk.free
+                registered = {d["id"] for d in self.devices}
+                unknown = sum(ID_RE.fullmatch(p.name) is not None and p.name not in registered
+                              and not p.is_symlink() and p.is_dir() for p in self.backup_dir.iterdir())
             except (OSError, RuntimeError):
                 total = free = 0
             return {"devices": devices, "events":self.events[:50], "restore":self.restore.status(), "storage": {"path": str(self.backup_dir),
-                    "total": total, "free": free,
+                    "total": total, "free": free, "locations":list(locations.values()), "unregistered_mac_folders":unknown,
                     "backup_bytes": sum(b["compressed_bytes"] for d in devices for b in d["backups"])}}
 
     def upsert(self, raw):
@@ -618,7 +677,7 @@ class Manager:
                                    "speed":0, "automatic":automatic, "cancel_requested":False,
                     "message":"Waiting for the backup queue", "stop":threading.Event()}
             self.q.put(identity)
-            self.log(self.get(identity),"Queued",("Scheduled backup" if automatic else kind.capitalize())+" queued")
+            self.log(self.get(identity),"Queued",("NAS copy" if kind == "replicate" else "Scheduled backup" if automatic else kind.capitalize())+" queued")
 
     def backup_all(self):
         """Queue only opted-in, idle Pis; individual and scheduled jobs are independent."""
@@ -705,7 +764,11 @@ class Manager:
             except (OSError, RuntimeError, ValueError) as exc:
                 return [str(exc)]
         warnings = []
-        for meta in self.folder_records(device, folder, location)[device["keep"]:]:
+        keep = device.get("nas_keep", device["keep"]) if location != "local" and device.get("destination") == "both" else device["keep"]
+        for meta in self.folder_records(device, folder, location)[keep:]:
+            # Never discard the only verified copy while NAS replication is pending.
+            if location == "local" and meta.get("replicate_to") and meta.get("replication_complete") is not True:
+                continue
             path = folder / meta["file"]
             try:
                 if isinstance(folder, Path):
@@ -742,6 +805,11 @@ class Manager:
         try:
             if stop.is_set():
                 raise Cancelled("Job cancelled")
+            if kind == "replicate":
+                if sys.platform == "darwin":
+                    caf = subprocess.Popen(["/usr/bin/caffeinate","-i","-m","-w",str(os.getpid())],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+                self.replicate_job(device, stop, update)
+                return
             self.update(identity,"Connecting",message="Checking SSH access and disk size")
             info = remote_info(device, stop)
             if stop.is_set():
@@ -792,12 +860,17 @@ class Manager:
             meta = {"file":path.name, "device_id":identity, "device_name":device["name"], "created":now(),
                     "disk":info["disk"], "raw_bytes":info["bytes"], "compressed_bytes":tmp.stat().st_size,
                     "sha256_uncompressed":digest, "verified":True, "method":"non-atomic live disk image"}
+            if device.get("destination") == "both":
+                meta.update(replicate_to=device["nas_url"], replication_complete=False,
+                            replica_keep=device.get("nas_keep", device["keep"]))
             # A crash between these writes leaves an unlisted image, never an assumed success.
             tmp.replace(path)
             tmp = None
             atomic_json(path.with_name(path.name+".json"),meta)
             warnings = self.prune(device, folder, location)
             msg = "Image saved and SHA-256 verified."
+            if device.get("destination") == "both":
+                msg += " NAS copy pending; it will run automatically."
             if warnings:
                 msg += " Retention warning: "+"; ".join(warnings)
             with self.lock:
@@ -824,6 +897,11 @@ class Manager:
                 tmp = None
             repeated_retry = False
             with self.lock:
+                if kind == "replicate":
+                    saved = self.get(identity)
+                    saved["replication_retry_at"] = time.time() + RETRY_SECONDS
+                    self.save()
+                    message = "Mac backup retained; NAS copy will retry. " + message
                 if kind == "backup":
                     saved = self.get(identity)
                     repeated_retry = bool(job.get("automatic") and saved.get("schedule_retry_at"))
@@ -848,6 +926,102 @@ class Manager:
                 with contextlib.suppress(subprocess.TimeoutExpired):
                     caf.wait(timeout=5)
 
+    def replicate_job(self, device, stop, update):
+        """Copy an already verified local image, without contacting the Raspberry Pi."""
+        identity = device["id"]
+        pending = self.pending_copies(device)
+        if not pending:
+            self.update(identity, "Complete", message="No pending NAS copies.")
+            return
+        meta = pending[-1]  # oldest first, to relieve local retention pressure
+        location = meta["replicate_to"]
+        source = self.source_path(device, meta)
+        tmp = None
+        try:
+            with self.open_backup_folder(device, location, create=True) as folder:
+                self.cleanup_folder(device, folder)
+                target = folder / meta["file"]
+                sidecar = target.with_name(target.name + ".json")
+                original = {k:v for k,v in meta.items() if k not in
+                            ("location","path","started_at","replicate_to","replication_complete","replica_keep")}
+                if target.exists() or sidecar.exists():
+                    # Retry after an interruption during commit, but never overwrite an unrelated file.
+                    if target.is_symlink() or not target.is_file() or target.stat().st_size != meta["compressed_bytes"]:
+                        raise RuntimeError("Existing NAS image conflicts with the pending copy.")
+                    if sidecar.exists() and (sidecar.is_symlink() or json.loads(sidecar.read_text()) != original):
+                        raise RuntimeError("Existing NAS sidecar conflicts with the pending copy.")
+                    update("Verifying NAS",0,meta["raw_bytes"])
+                    verify_image(target, meta["raw_bytes"], meta["sha256_uncompressed"],
+                                 lambda stage,*args:update("Verifying NAS",*args), stop)
+                else:
+                    if free_space(folder) < meta["compressed_bytes"] + MIN_FREE:
+                        raise RuntimeError("Not enough available NAS space for the verified image.")
+                    tmp = target.with_name(target.name + ".partial")
+                    start, count = time.monotonic(), 0
+                    try:
+                        with source.open("rb") as src, tmp.open("xb") as dst:
+                            while True:
+                                if stop.is_set():
+                                    raise Cancelled("NAS copy cancelled")
+                                chunk = src.read(BUFFER)
+                                if not chunk:
+                                    break
+                                if free_space(folder) < MIN_FREE:
+                                    raise RuntimeError("NAS storage is full.")
+                                dst.write(chunk)
+                                count += len(chunk)
+                                update("Copying to NAS",count,meta["compressed_bytes"],count/max(.01,time.monotonic()-start))
+                            dst.flush()
+                            os.fsync(dst.fileno())
+                        if count != meta["compressed_bytes"]:
+                            raise RuntimeError("Local image size changed.")
+                        update("Verifying NAS",0,meta["raw_bytes"])
+                        verify_image(tmp, meta["raw_bytes"], meta["sha256_uncompressed"],
+                                     lambda stage,*args:update("Verifying NAS",*args), stop)
+                        with self.lock:
+                            if stop.is_set():
+                                raise Cancelled("NAS copy cancelled")
+                            self.update(identity,"Finishing",message="Saving verified NAS copy")
+                        if target.exists() or sidecar.exists():
+                            raise RuntimeError("NAS backup filename already exists.")
+                        tmp.replace(target)
+                        tmp = None
+                    finally:
+                        if tmp is not None:
+                            with contextlib.suppress(OSError, RuntimeError):
+                                tmp.unlink(missing_ok=True)
+                with self.lock:
+                    if stop.is_set():
+                        raise Cancelled("NAS copy cancelled")
+                    self.update(identity,"Finishing",message="Saving verified NAS copy")
+                if not sidecar.exists():
+                    atomic_json(sidecar,original)
+                # The durable local marker remains pending until verified NAS metadata is committed.
+                local_sidecar = source.with_name(source.name+".json")
+                local_meta = json.loads(local_sidecar.read_text())
+                local_meta["replication_complete"] = True
+                self.check_storage()
+                atomic_json(local_sidecar,local_meta)
+                retention_device = {**device,"destination":"both","nas_keep":
+                                    (device.get("nas_keep",device["keep"]) if device.get("destination")=="both" else device["keep"])
+                                    if device.get("nas_url")==location else meta.get("replica_keep",device["keep"])}
+                warnings = self.prune(retention_device,folder,location)
+                warnings += self.prune(device,location="local")
+            with self.lock:
+                saved = self.get(identity)
+                saved.pop("replication_retry_at",None)
+                self.save()
+                message = "Mac and NAS copies verified."
+                if warnings:
+                    message += " Retention warning: " + "; ".join(warnings)
+                self.update(identity,"Complete",message=message)
+                self.log(device,"Complete",message)
+        except (OSError, RuntimeError):
+            with contextlib.suppress(OSError, RuntimeError, ValueError):
+                if not self.location_status(location)["online"]:
+                    self.request_nas_connection(location,automatic=True)
+            raise
+
     def finish_schedule(self, d, stage, current):
         """Only a verified completion covers the due run; retry failures.
         An explicit cancellation skips the due occurrence, not all future runs."""
@@ -868,7 +1042,12 @@ class Manager:
             if self.restore.busy():
                 return
             for d in self.devices:
-                if not d["enabled"] or self.is_active(d["id"]):
+                if self.is_active(d["id"]):
+                    continue
+                if current.timestamp() >= d.get("replication_retry_at",0) and self.pending_copies(d):
+                    self.enqueue(d["id"], "replicate", automatic=True)
+                    continue
+                if not d["enabled"]:
                     continue
                 due = due_datetime(d)
                 if not due or current < due or current.timestamp() < d.get("schedule_retry_at", 0):

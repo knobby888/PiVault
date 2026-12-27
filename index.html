@@ -31,6 +31,7 @@
       <div class="stat"><div class="stat-label">Backup storage <span>▤</span></div><strong id="stat-storage">—</strong><small>Verified images on connected storage</small></div>
       <div class="stat"><div class="stat-label">Available disk space <span>◔</span></div><strong id="stat-free">—</strong><div class="storagebar"><div id="disk-bar"></div></div><small id="disk-caption">Mac backup volume (NAS space shown per Pi)</small></div>
     </div>
+    <div id="storage-locations" class="storage-locations"></div>
     <div class="section-heading"><div><h2>Raspberry Pis</h2><p>Back up one Pi at a time while your services keep running.</p></div><button id="backup-all" class="secondary">Back up all</button></div>
     <div id="devices" class="devices" aria-live="polite"></div>
     <div class="note"><div class="note-icon">i</div><div><strong>About live backups</strong><p>Disk images are made while your Pi is running. Verification checks the complete image, compression and SHA-256, not filesystem consistency or bootability. Keep application exports and test a restore on a spare SD card.</p></div></div>
@@ -44,9 +45,13 @@
   <section id="restore" hidden>
     <div class="note"><div class="note-icon">!</div><div><strong>Restoring erases the destination card.</strong><p>Insert only the spare SD card you intend to erase, using your built-in or external SD reader. Disconnect unrelated removable drives. Internal fixed disks, APFS disks and disks holding your backups are excluded. A verified live image is not a guarantee that the Pi will boot.</p></div></div>
     <div class="panel setup-panel restore-panel backup-picker">
-      <div class="restore-heading"><h2>Choose a verified backup</h2><label class="backup-filter" for="restore-device">Show Raspberry Pi<select id="restore-device"><option value="">All Raspberry Pis</option></select></label></div>
+      <h2>Choose a verified backup</h2>
+      <div class="restore-filters"><label>Raspberry Pi<select id="restore-device"><option value="">All Raspberry Pis</option></select></label>
+      <label>Location<select id="restore-location"><option value="">Mac and all NAS shares</option><option value="local">Mac storage</option><option value="nas">All NAS shares</option></select></label>
+      <label>Search images<input id="restore-search" type="search" placeholder="Pi name, date or filename"></label></div>
+      <p id="restore-count" role="status"></p><div id="restore-catalogue"></div>
       <div class="table-wrap backup-list"><table class="backup-table"><thead><tr><th>Choose</th><th>Raspberry Pi / image file</th><th>Backup date</th><th>Compressed</th><th>Original disk</th><th>Status</th></tr></thead><tbody id="restore-backup-rows"></tbody></table></div>
-      <p id="restore-backup-empty" hidden>No verified backups for this device.</p>
+      <p id="restore-backup-empty" hidden>No verified backups match these filters. Check the locations above.</p>
       <div class="selected-backup" aria-live="polite"><strong id="restore-source-name">No backup selected</strong><p id="restore-source-details">Select a verified backup to check the required card capacity.</p><p id="restore-source-file" class="backup-filename" hidden></p></div>
     </div>
     <div class="restore-layout">
@@ -170,15 +175,15 @@
       <ol>
         <li>Open Pi Vault from Applications or add it to the Dock. Click the menu bar icon to reopen the dashboard.</li>
         <li>For automatic backups, use <strong>Edit</strong> on each Pi, enable automatic backups and select daily, weekly or monthly, the day, time and retention. Missed runs catch up when Pi Vault can run; failures retry every 15 minutes. Older verified images are removed only after a successful new backup. Incomplete files are cleaned up and cannot be restored.</li>
-        <li>In the Pi Vault menu, enable <strong>Start backups at login</strong> if you want scheduled backups and the menu bar icon to start automatically when you log in. To stop all jobs safely, use <strong>Stop Backup Service and Quit…</strong> after active jobs finish.</li>
+        <li>In the Pi Vault menu, enable <strong>Start backups at login</strong> if you want scheduled backups and the menu bar icon to start automatically when you log in. Choose <strong>Start minimised at login</strong> in the same menu to hide the dashboard at login. To stop all jobs safely, use <strong>Stop Backup Service and Quit…</strong> after active jobs finish.</li>
         <li>Keep Pi Vault running (you may close its window). The menu bar icon shows backup and restoration progress. The Mac must be awake and connected to run a backup; a missed schedule is caught up when the service is available.</li>
       </ol>
     </div>
 
-    <div class="panel setup-panel"><h2>Backup location</h2><p>Choose Mac storage or a local SMB NAS share separately for each Pi in Edit. The default Mac storage location is below. NAS images are saved in the PiVault folder on the selected share.</p><div class="path" id="storage-path">Loading…</div><p>Use Finder → Go → Go to Folder to open a path. Do not delete image sidecar JSON files if you want their backups listed here.</p></div>
+    <div class="panel setup-panel"><h2>Backup location</h2><p>Choose Mac storage, a local SMB NAS share, or both separately for each Pi in Edit. The default Mac storage location is below. NAS images are saved in the PiVault folder on the selected share.</p><div class="path" id="storage-path">Loading…</div><p>Use Finder → Go → Go to Folder to open a path. Do not delete image sidecar JSON files if you want their backups listed here.</p></div>
     <div class="panel setup-panel"><h2>Restore a Pi</h2><p>Use the new <strong>Restore</strong> tab for guided card detection, authorization, writing and full read-back verification. The manual Raspberry Pi Imager method below remains available.</p><ol><li>Find the desired <code>.img.gz</code> and its <code>.json</code> sidecar in Backup history.</li><li>Decompress a copy of the image with <code>gzip -dc</code> in Terminal; allow room for the original disk size.</li><li>Open Raspberry Pi Imager, choose <strong>Use custom</strong> and select the decompressed <code>.img</code>.</li><li>Write it to a blank SD card at least as large in actual bytes as the original disk. Double-check the destination: writing erases it.</li><li>Try the recovered card on a spare Pi or with the original Pi disconnected to avoid duplicate identities.</li></ol><p>See the included README for exact commands, scheduled backup setup and limitations.</p></div>
   </section>
-  <footer>Pi Vault v2.0 beta 7 <span>•</span> No cloud services <span>•</span> Local SSH backups</footer>
+  <footer>Pi Vault v2.0 beta 10 <span>•</span> No cloud services <span>•</span> Local SSH backups</footer>
 </main>
 <div id="device-modal-backdrop" class="device-modal-backdrop" hidden></div>
 <dialog id="device-dialog" role="dialog" aria-modal="true" aria-labelledby="dialog-heading">
@@ -189,11 +194,12 @@
     <label>IP address or hostname<input name="host" required placeholder="192.168.0.100 or raspberrypi.local"></label>
     <div class="form-row"><label>SSH username<input name="user" required placeholder="pi"></label><label>SSH port<input name="port" type="number" min="1" max="65535" required value="22"></label></div>
     <div class="form-divider"></div>
-    <label>Backup destination<select name="destination"><option value="local">Mac storage</option><option value="nas">Local NAS (SMB share)</option></select></label>
+    <label>Backup destination<select name="destination"><option value="local">Mac storage</option><option value="nas">Local NAS (SMB share)</option><option value="both">Mac + NAS (two verified copies)</option></select></label>
     <div id="nas-fields" class="schedule-fields" hidden>
       <label>NAS share address<input name="nas_url" placeholder="smb://nas.local/Backups" maxlength="1024"><small>One share only. Do not enter a username or password in the address.</small></label>
       <button id="nas-connect" type="button" class="secondary">Connect NAS in Finder</button>
-      <p class="form-help">Choose Remember this password in Keychain in Finder. Pi Vault checks the mounted share before writing and never falls back to local storage.</p>
+      <p class="form-help">Save the password in Keychain. NAS-only never falls back to Mac storage. Mac + NAS saves locally first, then copies and verifies the same image on the NAS automatically.</p>
+      <label id="nas-retention" hidden>Keep verified NAS images<input name="nas_keep" type="number" value="7" min="1" max="90"><small>Independent of Mac retention in Mac + NAS mode.</small></label>
     </div>
     <label class="switch-label"><input type="checkbox" name="include_in_backup_all" checked><span><b>Include in Back up all</b><small>Turn off to skip this Pi when using Back up all. Individual and scheduled backups still work.</small></span></label>
     <label class="switch-label"><input type="checkbox" name="enabled"><span><b>Automatic backups</b><small>Catch up missed schedules when your Mac and Pi are available.</small></span></label>

@@ -29,7 +29,7 @@ The native app is ad-hoc signed, not Apple Developer ID signed or notarized. No 
 2. Stop the old version:
    - For the v2 beta, choose **Pi Vault → Stop Backup Service and Quit…**. Keep your start-at-login preference if you want it to remain enabled.
    - For v1.2.1, double-click **Remove Background Service.command** if you installed its background service. Otherwise press Control-C in the old dashboard's Terminal window after jobs finish.
-3. Unzip the downloaded ZIP, then double-click the `PiVault-2.0.0-beta.9-x86_64.dmg` file.
+3. Unzip the downloaded ZIP, then double-click the `PiVault-2.0.0-beta.10-x86_64.dmg` file.
 4. Drag **Pi Vault.app** into **Applications**. If upgrading, replace the existing Pi Vault app. Eject the disk image.
 5. Open Pi Vault from Applications; optionally drag its icon to your Dock for easy access.
 6. If macOS reports an unidentified developer, first verify the download. On Big Sur, the per-app approval is in **System Preferences → Security & Privacy → General → Open Anyway**, if offered. Do not disable Gatekeeper or SIP. Do not open software that macOS identifies as malicious.
@@ -140,11 +140,21 @@ Backups contain the entire Pi disk, including credentials and databases; they ar
 - **No SD card detected:** confirm the card appears in Disk Utility, is removable and writable, and check the reader. Try an external USB SD reader.
 - **Backup or restore verification failed:** do not rely on that image/card. Check available space, card health and network connectivity; run another backup or restore to a spare card.
 
+### Mac + NAS backups (Beta 10)
+
+Edit a Pi, select **Mac + NAS (two verified copies)**, enter the SMB share and set independent Mac and NAS retention. Pi Vault reads the Pi once, saves and verifies the Mac image, then automatically queues a copy to the NAS (normally within 20 seconds). The copy is verified by decompressing it and checking its SHA-256. If the share is offline, the local image stays verified, the copy is pending and retries every 15 minutes without another SSH imaging run. Pending local images are protected from automatic retention and may temporarily exceed the configured count; ensure adequate Mac space. Cancelling a copy defers it, not the original backup. Existing NAS-only and Mac-only choices are unchanged.
+
+Restore scans Mac and all configured or previously registered NAS shares, with counts, location filters, and search. An unavailable share or unreadable folder is shown separately. Images must have a matching valid verification sidecar and registered Pi ID; unlisted files are not treated as verified. If an old image is absent, check the Mac storage path, whether the corresponding Pi is still registered, and whether both image and JSON sidecar exist. Keep the NAS mounted through a NAS restore. The same image checksum and disk protection checks run before SD writing.
+
+The overview shows space used/free for each registered NAS share; shares on the same physical NAS may report the same underlying capacity, so totals are not added together.
+
+**Start minimised at login** controls the background dashboard launch when **Start backups at login** is enabled. It defaults on to preserve the existing behaviour. Manual launches still show the window.
+
 ## Important limitations and testing
 
 Live full-disk backups are **not atomic filesystem snapshots**. SHA-256 verifies the captured bytes, not that databases or filesystems were consistent while the Pi was running. Retain application-specific exports (for example, Homebridge, Pi-hole and Docker database backups) as well. Always test a spare SD card before relying on a backup for disaster recovery.
 
-Beta 9 adds per-Pi SMB NAS destinations and destination-specific retention, with no silent local fallback. Beta 8 added per-Pi inclusion in Back up all. Beta 7 added Show Backup in Finder to the Beta 6 overview. Automated tests cover the Finder request and existing behaviour. The Intel installer build checks Mach-O deployment targets, bundled runtime, DMG and checksum. Actual native app behaviour on Big Sur hardware still needs to be validated. The image format and protected SD-card writer remain compatible; SSH cancellation is now responsive.
+Beta 10 adds Mac + NAS copies, NAS capacity and restore catalogue diagnostics. Beta 9 adds per-Pi SMB NAS destinations and destination-specific retention, with no silent local fallback. Beta 8 added per-Pi inclusion in Back up all. Beta 7 added Show Backup in Finder to the Beta 6 overview. Automated tests cover the Finder request and existing behaviour. The Intel installer build checks Mach-O deployment targets, bundled runtime, DMG and checksum. Actual native app behaviour on Big Sur hardware still needs to be validated. The image format and protected SD-card writer remain compatible; SSH cancellation is now responsive.
 
 ## Source, legacy version and rollback
 

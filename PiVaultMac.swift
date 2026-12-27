@@ -41,6 +41,7 @@ final class PiVaultApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNav
     private var busy = false
     private var loginEnabled = false
     private var loginItem: NSMenuItem!
+    private var minimisedItem: NSMenuItem!
     private var backendReady = false
     private var statusItem: NSStatusItem!
     private var activityHeading: NSMenuItem!
@@ -55,7 +56,7 @@ final class PiVaultApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNav
     private var showUpdateResult = false
     private var availableUpdate: UpdateInfo?
     private let defaults = UserDefaults.standard
-    private var installedVersion: String { Bundle.main.object(forInfoDictionaryKey: "PiVaultVersion") as? String ?? "2.0.0-beta.9" }
+    private var installedVersion: String { Bundle.main.object(forInfoDictionaryKey: "PiVaultVersion") as? String ?? "2.0.0-beta.10" }
     private var autoUpdates: Bool { defaults.bool(forKey: "AutoCheckUpdates") }
     private let statusSession: URLSession = {
         let config = URLSessionConfiguration.ephemeral
@@ -70,7 +71,7 @@ final class PiVaultApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNav
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
-        defaults.register(defaults: ["AutoCheckUpdates": true])
+        defaults.register(defaults: ["AutoCheckUpdates": true, "StartMinimisedAtLogin": true])
         if let data = defaults.data(forKey: "PiVaultUpdateInfo"),
            let cached = try? JSONDecoder().decode(UpdateInfo.self, from: data),
            cached.current == installedVersion {
@@ -79,7 +80,7 @@ final class PiVaultApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNav
         makeMenus()
         makeWindow()
         makeStatusMenu()
-        if !CommandLine.arguments.contains("--background") { showWindow() }
+        if !CommandLine.arguments.contains("--background") || !defaults.bool(forKey: "StartMinimisedAtLogin") { showWindow() }
         start()
         activityTimer = Timer(timeInterval: 3, repeats: true) { [weak self] _ in
             self?.pollActivity()
@@ -114,6 +115,9 @@ final class PiVaultApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNav
         open.target = self
         loginItem = menu.addItem(withTitle: "Start backups at login", action: #selector(toggleLogin), keyEquivalent: "")
         loginItem.target = self
+        minimisedItem = menu.addItem(withTitle: "Start minimised at login", action: #selector(toggleMinimised), keyEquivalent: "")
+        minimisedItem.target = self
+        minimisedItem.state = defaults.bool(forKey: "StartMinimisedAtLogin") ? .on : .off
         let updates = menu.addItem(withTitle: "Check for Updates…", action: #selector(checkUpdates), keyEquivalent: "")
         updates.target = self
         let auto = menu.addItem(withTitle: "Automatically check for updates", action: #selector(toggleAutoUpdates), keyEquivalent: "")
@@ -253,6 +257,12 @@ final class PiVaultApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNav
                 self.status.stringValue = detail.isEmpty ? "Unable to start Pi Vault." : detail
             }
         }
+    }
+
+    @objc private func toggleMinimised() {
+        let next = !defaults.bool(forKey: "StartMinimisedAtLogin")
+        defaults.set(next, forKey: "StartMinimisedAtLogin")
+        minimisedItem.state = next ? .on : .off
     }
 
     @objc private func toggleLogin() {

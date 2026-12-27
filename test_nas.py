@@ -77,6 +77,86 @@ class NasTests(unittest.TestCase):
         self.m = app.Manager(self.m.state_dir, self.m.backup_dir, start=False)
         self.assertEqual(len(self.m.backups(self.m.get(self.d["id"]))), 2)
 
+    def both(self):
+        self.d = self.m.upsert({**self.d, "destination":"both","nas_url":URL,
+                                "keep":1,"nas_keep":2})
+        return self.d
+
+    def replicate(self):
+        self.m.scheduler_tick()
+        self.m.run_job(self.m.q.get_nowait())
+        return self.m.jobs[self.d["id"]]["stage"]
+
+    def test_dual_mode_one_image_and_independent_retention(self):
+        self.both()
+        for _ in range(3):
+            self.assertEqual(self.job(), "Complete")
+            self.assertEqual(len(self.m.pending_copies(self.d)), 1)
+            with mock.patch.object(app,"remote_info",side_effect=AssertionError("Must not contact Pi")):
+                self.assertEqual(self.replicate(), "Complete")
+        rows=self.m.backups(self.d)
+        self.assertEqual(sum(r["location"]=="local" for r in rows),1)
+        self.assertEqual(sum(r["location"]==URL for r in rows),2)
+        for row in rows:
+            self.assertEqual(gzip.decompress(Path(row["path"]).read_bytes()),DATA)
+        self.assertEqual(self.m.pending_copies(self.d),[])
+
+    def test_dual_mode_offline_pending_survives_restart_and_retention(self):
+        self.both()
+        self.connected=False
+        for _ in range(2):
+            self.assertEqual(self.job(),"Complete")
+        self.assertEqual(len(self.m.pending_copies(self.d)),2)
+        self.assertEqual(self.replicate(),"Failed")
+        self.assertEqual(len(self.m.backups(self.d,"local")),2)
+        self.m=app.Manager(self.m.state_dir,self.m.backup_dir,start=False)
+        self.d=self.m.get(self.d["id"])
+        self.assertEqual(len(self.m.pending_copies(self.d)),2)
+        self.connected=True
+        self.d["replication_retry_at"]=0
+        self.assertEqual(self.replicate(),"Complete")
+        self.assertEqual(self.replicate(),"Complete")
+        self.assertEqual(len(self.m.backups(self.d,"local")),1)
+        self.assertEqual(len(self.m.backups(self.d,URL)),2)
+
+    def test_cancelled_replica_retains_local_and_defers_retry(self):
+        self.both()
+        self.assertEqual(self.job(),"Complete")
+        self.m.scheduler_tick()
+        self.m.action(self.d["id"],"cancel")
+        self.m.run_job(self.m.q.get_nowait())
+        self.assertEqual(self.m.jobs[self.d["id"]]["stage"],"Cancelled")
+        self.assertEqual(len(self.m.pending_copies(self.d)),1)
+        self.assertGreater(self.m.get(self.d["id"])["replication_retry_at"],0)
+
+    def test_catalogue_counts_in_both_locations_and_disconnected(self):
+        self.assertEqual(self.job(),"Complete")
+        self.configure()
+        self.assertEqual(self.job(),"Complete")
+        self.d.pop("nas_history",None)  # migrated configuration still scans current NAS
+        rows, reports=self.m.catalogue(self.d)
+        self.assertEqual(len(rows),2)
+        self.assertEqual({r["location"]:r["verified"] for r in reports},{"local":1,URL:1})
+        local=self.m.folder(self.d)
+        (local/app.backup_filename("Unlisted")).write_bytes(b"not verified")
+        rows,reports=self.m.catalogue(self.d)
+        self.assertEqual(reports[0]["image_files"],2)
+        self.assertEqual(reports[0]["verified"],1)
+        self.connected=False
+        rows,reports=self.m.catalogue(self.d)
+        self.assertEqual(len(rows),1)
+        self.assertEqual(reports[1]["status"],"unavailable")
+        self.assertFalse(self.m.snapshot()["storage"]["locations"][1]["online"])
+
+    def test_replica_verification_failure_never_commits_nas_image(self):
+        self.both()
+        self.assertEqual(self.job(),"Complete")
+        with mock.patch.object(app,"verify_image",side_effect=RuntimeError("checksum mismatch")):
+            self.assertEqual(self.replicate(),"Failed")
+        self.assertEqual(len(self.m.pending_copies(self.d)),1)
+        self.assertEqual(self.m.backups(self.d,URL),[])
+        self.assertFalse(list((self.root/"PiVault"/self.d["id"]).glob("*.partial")))
+
     def test_disconnected_share_no_local_fallback_and_retry_reconnect(self):
         self.configure()
         self.connected = False

@@ -1,7 +1,7 @@
 "use strict";
 const $ = id => document.getElementById(id);
 const state = {devices:[], storage:{}, token:""};
-const active = new Set(["Queued","Connecting","Imaging","Verifying","Finishing","Checking"]);
+const active = new Set(["Queued","Connecting","Imaging","Verifying","Finishing","Checking","Copying to NAS","Verifying NAS"]);
 let view = "overview";
 let alertTimer;
 let dialogOpener;
@@ -87,9 +87,10 @@ function updateScheduleForm(){
  }
 }
 function updateDestinationForm(){
- const f=$("device-form"),nas=f.elements.destination.value==="nas";
+ const f=$("device-form"),both=f.elements.destination.value==="both",nas=f.elements.destination.value!=="local";
  $("nas-fields").hidden=!nas;
  f.elements.nas_url.required=nas;
+ $("nas-retention").hidden=!both;f.elements.nas_keep.disabled=!both;f.elements.nas_keep.required=both;
 }
 function openForm(d){
  const form=$("device-form");form.reset();
@@ -97,6 +98,7 @@ function openForm(d){
  form.elements.include_in_backup_all.checked=d?.include_in_backup_all!==false;
  form.elements.destination.value=d?.destination||"local";
  form.elements.nas_url.value=d?.nas_url||"";
+ form.elements.nas_keep.value=d?.nas_keep??d?.keep??7;
  updateDestinationForm();
  form.elements.enabled.checked=!!d?.enabled;updateScheduleForm();
  $("dialog-heading").textContent=d?"Edit Raspberry Pi":"Add Raspberry Pi";$("form-error").hidden=true;showDeviceDialog();
@@ -119,7 +121,7 @@ function renderDevice(d){
  const j=d.job,busy=active.has(j?.stage),latest=d.backups[0],card=element("article","device");
  const cancelling=busy&&(j.cancel_requested||cancelPending.has(d.id)),finishing=j?.stage==="Finishing";
  card.dataset.deviceId=d.id;
- card.dataset.controlsKey=JSON.stringify([busy,!!cancelling,finishing,restoreActive(),!!latest,busy?null:[d.name,d.host,d.user,d.port,d.keep,d.time,d.frequency,d.weekday,d.month_day,d.enabled,d.include_in_backup_all,d.destination,d.nas_url]]);
+ card.dataset.controlsKey=JSON.stringify([busy,!!cancelling,finishing,restoreActive(),!!latest,busy?null:[d.name,d.host,d.user,d.port,d.keep,d.time,d.frequency,d.weekday,d.month_day,d.enabled,d.include_in_backup_all,d.destination,d.nas_url,d.nas_keep]]);
  const top=element("div","device-top");
  const pi=element("div","pi-icon","▣");pi.setAttribute("aria-hidden","true");
  const title=element("div","device-title");title.append(element("h3","",d.name),element("small","",d.user+"@"+d.host+":"+d.port));
@@ -130,11 +132,13 @@ function renderDevice(d){
  detail(details,"Schedule",scheduleLabel(d));
  detail(details,"Back up all",d.include_in_backup_all===false?"Excluded":"Included");
  const dest=d.destination_status||{};
- detail(details,"Backup destination",d.destination==="nas"?(d.nas_url||"NAS")+" · "+(dest.online?"Connected":"Disconnected"):"Mac storage"+(dest.online===false?" · Unavailable":""));
- if(d.destination==="nas")detail(details,"NAS free space",dest.online?size(dest.free):"Unavailable");
+ const nas=d.nas_status||{};
+ detail(details,"Backup destination",d.destination==="both"?"Mac + NAS":d.destination==="nas"?(d.nas_url||"NAS")+" · "+(dest.online?"Connected":"Disconnected"):"Mac storage"+(dest.online===false?" · Unavailable":""));
+ if(d.destination!=="local")detail(details,"NAS free space",nas.online?size(nas.free):"Unavailable");
+ if(d.pending_copies)detail(details,"NAS copies pending",String(d.pending_copies)+" · automatic retry");
  if(d.enabled)detail(details,"Next backup",nextBackupLabel(d));
  detail(details,"Detected disk",d.info?d.info.disk+" · "+size(d.info.bytes):"Not checked");
- detail(details,"Stored images",d.backups.length+" / "+d.keep+" · "+size(d.backups.reduce((n,b)=>n+b.compressed_bytes,0)));
+ detail(details,"Stored images",d.backups.filter(b=>b.location==="local").length+" Mac · "+d.backups.filter(b=>b.location!=="local").length+" NAS");
  card.append(details);
  const job=element("div","job-info");
  if(cancelling){job.append(element("p","","Stopping safely and removing incomplete backup data. Existing verified images will remain."));}
@@ -154,8 +158,15 @@ function render(){
  const ds=state.devices,storage=state.storage;
  $("stat-pis").textContent=ds.length;$("stat-active").textContent=ds.filter(d=>active.has(d.job?.stage)).length+" active or queued jobs";
  const images=ds.reduce((n,d)=>n+d.backups.length,0);$("stat-images").textContent=images;$("stat-storage").textContent=size(storage.backup_bytes);$("stat-free").textContent=size(storage.free);
- $("disk-bar").style.width=storage.total?((storage.total-storage.free)/storage.total*100)+"%":"0%";$("disk-caption").textContent="of "+size(storage.total)+" volume";
+ $("disk-bar").style.width=storage.total?((storage.total-storage.free)/storage.total*100)+"%":"0%";$("disk-caption").textContent="of "+size(storage.total)+" Mac volume";
  $("storage-path").textContent=storage.path||"—";$("backup-all").disabled=backupAllPending||restoreActive()||!ds.some(bulkEligible);
+ const storageRows=$("storage-locations");storageRows.replaceChildren();
+ for(const loc of (storage.locations||[]).filter(l=>l.location!=="local")){
+   const card=element("div","panel storage-location");
+   card.append(element("strong","",loc.location),element("p","",loc.online?size(loc.free)+" free of "+size(loc.total)+" · "+size(loc.used)+" used":"Disconnected · reconnect in Finder"));
+   if(loc.online&&loc.total){const bar=element("div","storagebar"),fill=element("div");fill.style.width=Math.max(0,Math.min(100,(loc.total-loc.free)/loc.total*100))+"%";bar.append(fill);card.append(bar);}
+   storageRows.append(card);
+ }
  const root=$("devices");
  if(!ds.length){
    if(!root.querySelector(".empty")){const empty=element("div","empty");empty.append(element("div","empty-icon","▣"),element("h3","","Connect your first Raspberry Pi"),element("p","","Run the included Connect script on your Mac, then add your Pi to start a verified backup."),button("+ Add Raspberry Pi","primary",()=>openForm()),button("View setup instructions","secondary",()=>navigate("setup")));root.replaceChildren(empty);}
@@ -236,9 +247,30 @@ function restoreChoices(){
 }
 function renderBackupChoices(choices,locked){
  const filter=$("restore-device");
- fillChoices(filter,state.devices.filter(d=>d.backups.length).map(d=>({value:d.id,label:d.name+" · "+d.host})),"All Raspberry Pis");
+ fillChoices(filter,state.devices.map(d=>({value:d.id,label:d.name+" · "+d.host})),"All Raspberry Pis");
  filter.disabled=locked;
- const visible=choices.filter(x=>!filter.value||x.d.id===filter.value);
+ const loc=$("restore-location"),search=$("restore-search"),q=search.value.trim().toLowerCase();
+ loc.disabled=search.disabled=locked;
+ const visible=choices.filter(x=>(!filter.value||x.d.id===filter.value)&&
+   (!loc.value||(loc.value==="local"?x.b.location==="local":x.b.location!=="local"))&&
+   (!q||[x.d.name,backupName(x.d,x.b),x.d.host,x.b.file,backupDate(x.b),date(backupDate(x.b)),x.b.location].join(" ").toLowerCase().includes(q)));
+ $("restore-count").textContent=visible.length+" shown of "+choices.length+" verified copies · "+choices.filter(x=>x.b.location==="local").length+" Mac · "+choices.filter(x=>x.b.location!=="local").length+" NAS";
+ const catalogue=$("restore-catalogue");
+ const reports=state.devices.filter(d=>!filter.value||d.id===filter.value).flatMap(d=>(d.catalogue||[]).map(r=>({d,r})));
+ const byLocation=new Map();
+ for(const {d,r} of reports){
+   const item=byLocation.get(r.location)||{verified:0,unlisted:0,unavailable:[]};
+   item.verified+=r.verified;item.unlisted+=Math.max(0,r.image_files-r.verified);
+   if(r.status!=="available")item.unavailable.push(d.name);
+   byLocation.set(r.location,item);
+ }
+ catalogue.replaceChildren();
+ if(state.storage.unregistered_mac_folders)catalogue.append(element("p","catalogue-line",state.storage.unregistered_mac_folders+" Mac backup folder(s) belong to previously removed or unregistered Pis. These are not eligible for guided restore; do not delete them."));
+ for(const [where,item] of byLocation){
+   const line=element("p","catalogue-line",(where==="local"?"Mac storage · "+(state.storage.path||""):where)+" — "+item.verified+" verified"+(item.unlisted?" · "+item.unlisted+" unlisted (missing or invalid verification metadata)":"")+(item.unavailable.length?" · Unavailable for "+item.unavailable.join(", "):""));
+   catalogue.append(line);
+ }
+
  if(selectedBackupId&&!visible.some(x=>x.id===selectedBackupId)){
    selectedBackupId="";$("restore-confirm").value="";
  }
@@ -278,7 +310,7 @@ function renderRestore(){
  $("restore-source-name").textContent=image?backupName(image.d,image.b)+" · "+date(backupDate(image.b)):"No backup selected";
  $("restore-source-details").textContent=image?"Compressed: "+size(image.b.compressed_bytes)+" · Required card capacity: "+image.b.raw_bytes.toLocaleString()+" bytes ("+size(image.b.raw_bytes)+")":"Select a verified backup to check the required card capacity.";
  $("restore-source-file").hidden=!image;
- $("restore-source-file").textContent=image?image.b.file:"";
+ $("restore-source-file").textContent=image?image.b.file+" · "+(image.b.location==="local"?"Mac storage":image.b.location):"";
  const fits=!!image&&!!disk&&image.b.raw_bytes<=disk.size&&image.b.raw_bytes%disk.block===0;
  $("restore-disk-details").textContent=disk?disk.size.toLocaleString()+" bytes · "+(image?(fits?"Capacity compatible":"Too small or incompatible block size"):"Select a backup to check capacity"):"Only verified writable removable disks are eligible.";
  $("restore-confirm-hint").textContent=disk?"Type ERASE "+disk.id+" (all existing card contents will be lost).":"Select a destination first.";
@@ -298,7 +330,9 @@ function renderRestore(){
  $("restore-authorization").hidden=!["Authorizing","Awaiting authorization"].includes(r.stage);
  $("restore-cancel").hidden=r.stage!=="Awaiting authorization";
 }
-$("restore-device").addEventListener("change",()=>{$("restore-confirm").value="";renderRestore();});
+for(const id of ["restore-device","restore-location","restore-search"]){
+ $(id).addEventListener(id==="restore-search"?"input":"change",()=>{$("restore-confirm").value="";renderRestore();});
+}
 $("restore-disk").addEventListener("change",()=>{$("restore-confirm").value="";renderRestore();});
 $("restore-confirm").addEventListener("input",renderRestore);
 $("restore-scan").addEventListener("click",async()=>{

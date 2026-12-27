@@ -48,3 +48,12 @@ body.device-modal-open{overflow:hidden}
 .backup-selected{background:var(--accent-light)}
 .selected-backup{border:1px solid #d6e3e5;border-radius:8px;background:#edf4f4;padding:12px;min-width:0}
 .selected-backup p{margin-top:5px}
+
+.restore-filters{display:flex;flex-wrap:wrap;gap:12px;margin:12px 0}
+.restore-filters label{flex:1 1 150px;min-width:0}
+.restore-filters select,.restore-filters input{width:100%;min-width:0}
+.catalogue-line{font-size:12px;overflow-wrap:anywhere;margin:4px 0}
+#restore-catalogue{margin-bottom:12px}
+.storage-locations{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:12px}
+.storage-location{padding:14px;min-width:0;overflow-wrap:anywhere}
+.storage-location p{font-size:13px;margin:6px 0}
