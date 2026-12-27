@@ -29,7 +29,7 @@ The native app is ad-hoc signed, not Apple Developer ID signed or notarized. No 
 2. Stop the old version:
    - For the v2 beta, choose **Pi Vault → Stop Backup Service and Quit…**. Keep your start-at-login preference if you want it to remain enabled.
    - For v1.2.1, double-click **Remove Background Service.command** if you installed its background service. Otherwise press Control-C in the old dashboard's Terminal window after jobs finish.
-3. Unzip the downloaded ZIP, then double-click the `PiVault-2.0.0-beta.13-x86_64.dmg` file.
+3. Unzip the downloaded ZIP, then double-click the `PiVault-2.0.0-beta.14-x86_64.dmg` file.
 4. Drag **Pi Vault.app** into **Applications**. If upgrading, replace the existing Pi Vault app. Eject the disk image.
 5. Open Pi Vault from Applications; optionally drag its icon to your Dock for easy access.
 6. If macOS reports an unidentified developer, first verify the download. On Big Sur, the per-app approval is in **System Preferences → Security & Privacy → General → Open Anyway**, if offered. Do not disable Gatekeeper or SIP. Do not open software that macOS identifies as malicious.
@@ -185,6 +185,8 @@ fitted copy, even with a NAS backup; a disk-full error aborts before writing.
 The native build includes the necessary ext tools from pinned upstream
 e2fsprogs source. See [MAC_APP.md](MAC_APP.md) for limitations.
 
-### Automatic compact backups (Beta 12)
+### Optional automatic compact backups (Beta 14)
 
-New compatible backups attempt to reduce the required card capacity by about 5%, up to 1 GiB, without changing the running Pi. Pi Vault prepares a temporary copy, checks its filesystem and verifies the resulting image before saving it. When space, layout or filesystem checks prevent safe compaction, the verified full-size image is retained instead. Existing backups are never rewritten. Compaction uses additional Mac working space and time, including for NAS-only backups. Both-location mode copies the verified result to the NAS. Actual fit depends on the source layout and used space; test a spare card before relying on any live backup.
+Automatic compaction is off by default, including on upgrade. Daily backups save and verify the full original disk image without the extra resize step. To opt in for all Pis, open Setup & recovery → Backup settings → Automatically compact new backups. The setting is saved locally and applies to backup jobs that start after the change. With compaction enabled, compatible backups attempt to reduce the required card capacity by about 5%, up to 1 GiB, without changing the running Pi. Pi Vault prepares a temporary copy, checks its filesystem and verifies the resulting image before saving it. When space, layout or filesystem checks prevent safe compaction, the verified full-size image is retained instead. Existing backups are never rewritten. Compaction uses additional Mac working space and time, including for NAS-only backups. Both-location mode copies the verified result to the NAS. Actual fit depends on the source layout and used space; test a spare card before relying on any live backup.
+
+Regardless of this setting, the Restore tab still offers safe fit-to-card preparation when a selected card is smaller than the image. Equal or larger eligible cards are written directly. Previously saved full-size and compacted images are unchanged.

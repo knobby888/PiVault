@@ -88,6 +88,12 @@
   </section>
   <section id="setup" hidden>
     <div class="panel setup-panel">
+      <h2>Backup settings</h2>
+      <label class="switch-label" for="automatic-compaction"><input id="automatic-compaction" type="checkbox" disabled><span>Automatically compact new backups</span></label>
+      <p id="compaction-help">Off (recommended): save and verify the full image without resizing. You can still fit compatible backups to smaller SD cards during restore. This setting applies to all Pis and to backup jobs that start after the change.</p>
+      <p id="compaction-saved" role="status" aria-live="polite"></p>
+    </div>
+    <div class="panel setup-panel">
       <h2>Connect a Raspberry Pi</h2>
       <p>Complete these steps once for every Raspberry Pi you want to back up. You do not need to shut down the Pi, remove its SD card or install a separate app on it.</p>
       <div class="note"><div class="note-icon">i</div><div><strong>Already using SSH?</strong><p>If you can already SSH from your Mac to the Raspberry Pi with a sudo-enabled account, skip straight to step 2. The Connect script installs the required Pi-side helper automatically.</p></div></div>
@@ -189,7 +195,7 @@
     <div class="panel setup-panel"><h2>Backup location</h2><p>Choose Mac storage, a local SMB NAS share, or both separately for each Pi in Edit. The default Mac storage location is below. NAS images are saved in the PiVault folder on the selected share.</p><div class="path" id="storage-path">Loading…</div><p>Use Finder → Go → Go to Folder to open a path. Do not delete image sidecar JSON files if you want their backups listed here.</p></div>
     <div class="panel setup-panel"><h2>Restore a Pi</h2><p>Use the new <strong>Restore</strong> tab for guided card detection, authorization, writing and full read-back verification. The manual Raspberry Pi Imager method below remains available.</p><ol><li>Find the desired <code>.img.gz</code> and its <code>.json</code> sidecar in Backup history.</li><li>Decompress a copy of the image with <code>gzip -dc</code> in Terminal; allow room for the original disk size.</li><li>Open Raspberry Pi Imager, choose <strong>Use custom</strong> and select the decompressed <code>.img</code>.</li><li>Write it to a blank SD card at least as large in actual bytes as the original disk. Double-check the destination: writing erases it.</li><li>Try the recovered card on a spare Pi or with the original Pi disconnected to avoid duplicate identities.</li></ol><p>See the included README for exact commands, scheduled backup setup and limitations.</p></div>
   </section>
-  <footer>Pi Vault v2.0 beta 13 <span>•</span> No cloud services <span>•</span> Local SSH backups</footer>
+  <footer>Pi Vault v2.0 beta 14 <span>•</span> No cloud services <span>•</span> Local SSH backups</footer>
 </main>
 <div id="device-modal-backdrop" class="device-modal-backdrop" hidden></div>
 <dialog id="device-dialog" role="dialog" aria-modal="true" aria-labelledby="dialog-heading">

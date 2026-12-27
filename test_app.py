@@ -42,6 +42,50 @@ class Tests(unittest.TestCase):
         identity=self.m.q.get_nowait()
         self.m.run_job(identity)
         return self.m.jobs[identity]["stage"]
+    def test_default_backup_skips_compaction_but_verifies_original(self):
+        self.assertFalse(self.m.snapshot()["backup_preferences"]["automatic_compaction"])
+        with mock.patch.object(self.m,"compact_backup") as compact, mock.patch.object(app,"verify_image",wraps=app.verify_image) as verify:
+            self.assertEqual(self.runjob(),"Complete")
+            compact.assert_not_called()
+            verify.assert_called_once()
+        image=self.m.backups(self.d)[0]
+        self.assertEqual(image["raw_bytes"],len(DATA))
+        self.assertEqual(image["sha256_uncompressed"],hashlib.sha256(DATA).hexdigest())
+        self.assertEqual(gzip.decompress((self.m.folder(self.d)/image["file"]).read_bytes()),DATA)
+        self.assertTrue(image["verified"])
+
+    def test_opt_in_and_opt_out_persist(self):
+        self.m.set_backup_preferences({"automatic_compaction":True})
+        reloaded=app.Manager(self.m.state_dir,self.m.backup_dir,start=False)
+        self.assertTrue(reloaded.snapshot()["backup_preferences"]["automatic_compaction"])
+        with mock.patch.object(self.m,"compact_backup",wraps=self.m.compact_backup) as compact:
+            self.assertEqual(self.runjob(),"Complete")
+            compact.assert_called_once()
+        self.m.set_backup_preferences({"automatic_compaction":False})
+        reloaded=app.Manager(self.m.state_dir,self.m.backup_dir,start=False)
+        self.assertFalse(reloaded.snapshot()["backup_preferences"]["automatic_compaction"])
+        with mock.patch.object(self.m,"compact_backup") as compact:
+            self.assertEqual(self.runjob(),"Complete")
+            compact.assert_not_called()
+
+    def test_preferences_reject_non_boolean_and_preserve_saved_value(self):
+        self.m.set_backup_preferences({"automatic_compaction":True})
+        for raw in ({}, {"automatic_compaction":"false"}, {"automatic_compaction":1}, {"automatic_compaction":None}, {"automatic_compaction":False,"other":True}):
+            with self.assertRaises(ValueError):
+                self.m.set_backup_preferences(raw)
+        self.assertTrue(self.m.preferences["automatic_compaction"])
+        self.assertEqual(json.loads(self.m.preferences_path.read_text()),{"automatic_compaction":True})
+        with mock.patch.object(app,"atomic_json",side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                self.m.set_backup_preferences({"automatic_compaction":False})
+        self.assertTrue(self.m.preferences["automatic_compaction"])
+
+    def test_invalid_preference_file_defaults_to_off(self):
+        for contents in ("not json", "[]", '{"automatic_compaction":"true"}'):
+            self.m.preferences_path.write_text(contents)
+            other=app.Manager(self.m.state_dir,self.m.backup_dir,start=False)
+            self.assertFalse(other.preferences["automatic_compaction"])
+
     def test_compaction_replaces_only_verified_derivative(self):
         folder=self.m.folder(self.d);folder.mkdir(exist_ok=True)
         raw=b"A"*20480
@@ -516,6 +560,18 @@ class Tests(unittest.TestCase):
             body=json.dumps({"id":self.i,"action":"test"})
             conn.request("POST","/api/action",body=body,headers={"Content-Type":"application/json","Origin":f"http://127.0.0.1:{port}","X-Pi-Vault-Token":"test-token"})
             r=conn.getresponse();self.assertEqual(r.status,200);r.read()
+            headers={"Content-Type":"application/json","Origin":f"http://127.0.0.1:{port}","X-Pi-Vault-Token":"test-token"}
+            conn.request("POST","/api/backup-preferences",body='{"automatic_compaction":true}',headers={**headers,"X-Pi-Vault-Token":"bad-token"})
+            r=conn.getresponse();self.assertEqual(r.status,403);r.read()
+            self.assertFalse(self.m.preferences["automatic_compaction"])
+            conn.request("POST","/api/backup-preferences",body='{"automatic_compaction":"true"}',headers=headers)
+            r=conn.getresponse();self.assertEqual(r.status,400);r.read()
+            conn.request("POST","/api/backup-preferences",body='{"automatic_compaction":true}',headers=headers)
+            r=conn.getresponse();self.assertEqual(r.status,200)
+            self.assertTrue(json.loads(r.read())["backup_preferences"]["automatic_compaction"])
+            conn.request("GET","/api/state")
+            r=conn.getresponse();self.assertEqual(r.status,200)
+            self.assertTrue(json.loads(r.read())["backup_preferences"]["automatic_compaction"])
             conn.close()
         finally:
             server.shutdown();server.server_close();thread.join()

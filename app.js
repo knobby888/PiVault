@@ -1,6 +1,7 @@
 "use strict";
 const $ = id => document.getElementById(id);
 const state = {devices:[], storage:{}, token:""};
+let compactionSaving=false;
 const active = new Set(["Queued","Connecting","Imaging","Verifying","Finishing","Checking","Copying to NAS","Verifying NAS","Compacting","Verifying compact backup"]);
 let view = "overview";
 let alertTimer;
@@ -156,6 +157,11 @@ function renderDevice(d){
 }
 function render(){
  const ds=state.devices,storage=state.storage;
+ const compaction=$("automatic-compaction");
+ if(!compactionSaving){
+   compaction.checked=state.backup_preferences?.automatic_compaction===true;
+   compaction.disabled=!state.token||!state.backup_preferences;
+ }
  $("stat-pis").textContent=ds.length;$("stat-active").textContent=ds.filter(d=>active.has(d.job?.stage)).length+" active or queued jobs";
  const images=ds.reduce((n,d)=>n+d.backups.length,0);$("stat-images").textContent=images;$("stat-storage").textContent=size(storage.backup_bytes);$("stat-free").textContent=size(storage.free);
  $("disk-bar").style.width=storage.total?((storage.total-storage.free)/storage.total*100)+"%":"0%";$("disk-caption").textContent="of "+size(storage.total)+" Mac volume";
@@ -202,6 +208,23 @@ let refreshing=false;
 async function refresh(){if(refreshing)return;refreshing=true;try{const r=await fetch("/api/state",{cache:"no-store"});if(!r.ok)throw new Error("Dashboard offline");Object.assign(state,await r.json());$("connection").textContent="Local server online";document.querySelector(".dot").classList.remove("offline");render();}catch(e){$("connection").textContent="Server unavailable";document.querySelector(".dot").classList.add("offline");}finally{refreshing=false;}}
 function navigate(next){view=next;for(const id of ["overview","history","restore","setup"])$(id).hidden=id!==next;document.querySelectorAll(".nav").forEach(b=>b.classList.toggle("active",b.dataset.view===next));const content={overview:["Overview","Manage your Raspberry Pi backups, all from your Mac."],history:["Backup history","Browse your successfully verified disk images."],restore:["Restore a Raspberry Pi","Write a verified backup to a spare SD card."],setup:["Setup & recovery","Connect your devices and prepare for a safe restore."]};$("page-title").textContent=content[next][0];$("page-desc").textContent=content[next][1];if(next==="restore")renderRestore();}
 document.querySelectorAll(".nav").forEach(b=>b.addEventListener("click",()=>navigate(b.dataset.view)));
+$("automatic-compaction").addEventListener("change",async e=>{
+ const input=e.currentTarget,enabled=input.checked;
+ compactionSaving=true;input.disabled=true;
+ $("compaction-saved").textContent="Saving…";
+ try {
+   const result=await api("/api/backup-preferences",{automatic_compaction:enabled});
+   state.backup_preferences=result.backup_preferences;
+   $("compaction-saved").textContent=enabled?"Saved — new backups will attempt compaction.":"Saved — new backups will skip compaction.";
+ }catch(err){
+   $("compaction-saved").textContent="Could not save setting: "+err.message;
+ }finally{
+   compactionSaving=false;
+   input.checked=state.backup_preferences?.automatic_compaction===true;
+   input.disabled=!state.backup_preferences;
+   await refresh();
+ }
+});
 $("device-form").elements.enabled.addEventListener("change",updateScheduleForm);
 $("device-form").elements.destination.addEventListener("change",updateDestinationForm);
 $("nas-connect").addEventListener("click",async()=>{

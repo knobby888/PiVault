@@ -393,6 +393,15 @@ class Manager:
         self.backup_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.config_path = self.state_dir / "devices.json"
         self.events_path = self.state_dir / "activity.json"
+        self.preferences_path = self.state_dir / "backup-preferences.json"
+        # Opt-in only, including existing installations upgrading from Beta 13.
+        self.preferences = {"automatic_compaction":False}
+        try:
+            preferences = json.loads(self.preferences_path.read_text())
+            if isinstance(preferences,dict) and preferences.get("automatic_compaction") is True:
+                self.preferences["automatic_compaction"] = True
+        except (OSError,ValueError):
+            pass
         self.events = json.loads(self.events_path.read_text()) if self.events_path.exists() else []
         self.lock = threading.RLock()
         self.devices = json.loads(self.config_path.read_text()) if self.config_path.exists() else []
@@ -620,6 +629,15 @@ class Manager:
                 raise ValueError("Backup no longer available.")
             return (folder if location == "local" else folder.path) / meta["file"]
 
+    def set_backup_preferences(self, raw):
+        if set(raw) != {"automatic_compaction"} or type(raw["automatic_compaction"]) is not bool:
+            raise ValueError("Automatic backup compaction must be on or off.")
+        with self.lock:
+            preferences = {"automatic_compaction":raw["automatic_compaction"]}
+            atomic_json(self.preferences_path, preferences)
+            self.preferences = preferences
+            return dict(preferences)
+
     def snapshot(self):
         with self.lock:
             devices = []
@@ -641,7 +659,7 @@ class Manager:
                               and not p.is_symlink() and p.is_dir() for p in self.backup_dir.iterdir())
             except (OSError, RuntimeError):
                 total = free = 0
-            return {"devices": devices, "events":self.events[:50], "restore":self.restore.status(), "storage": {"path": str(self.backup_dir),
+            return {"devices": devices, "backup_preferences":dict(self.preferences), "events":self.events[:50], "restore":self.restore.status(), "storage": {"path": str(self.backup_dir),
                     "total": total, "free": free, "locations":list(locations.values()), "unregistered_mac_folders":unknown,
                     "backup_bytes": sum(b["compressed_bytes"] for d in devices for b in d["backups"])}}
 
@@ -885,6 +903,7 @@ class Manager:
             device = dict(self.get(identity))
             job = self.jobs[identity]
             kind, stop = job["kind"], job["stop"]
+            automatic_compaction = self.preferences["automatic_compaction"]
         tmp = None
         caf = None
         storage = contextlib.ExitStack()
@@ -939,7 +958,9 @@ class Manager:
             digest = read_image(device,tmp,info["bytes"],update,stop,folder)
             update("Verifying",0,info["bytes"])
             verify_image(tmp, info["bytes"],digest,update,stop)
-            raw_bytes,digest,compact_meta=self.compact_backup(device,tmp,folder,info["bytes"],digest,stop,update)
+            raw_bytes,compact_meta=info["bytes"],{}
+            if automatic_compaction:
+                raw_bytes,digest,compact_meta=self.compact_backup(device,tmp,folder,raw_bytes,digest,stop,update)
             # Atomically cross the cancellation boundary. Once Finishing begins,
             # the verified image must be committed and retention may run.
             with self.lock:
@@ -1219,6 +1240,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 raise ValueError("Invalid request")
             if self.path == "/api/device":
                 self.server.manager.upsert(raw)
+            elif self.path == "/api/backup-preferences":
+                self.respond(200,{"backup_preferences":self.server.manager.set_backup_preferences(raw)}); return
             elif self.path == "/api/nas/connect":
                 self.server.manager.request_nas_connection(raw.get("url"))
             elif self.path == "/api/backup-all":
