@@ -20,6 +20,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import tempfile
 import time
 import uuid
 import unicodedata
@@ -46,7 +47,7 @@ STAMP_RE = re.compile(
 HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.-]{0,252}$")
 USER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]{0,62}$")
 TIME_RE = re.compile(r"^(?:[01]\d|2[0-3]):[0-5]\d$")
-ACTIVE = {"Queued", "Connecting", "Imaging", "Verifying", "Checking", "Finishing", "Copying to NAS", "Verifying NAS"}
+ACTIVE = {"Queued", "Connecting", "Imaging", "Verifying", "Checking", "Finishing", "Copying to NAS", "Verifying NAS", "Compacting", "Verifying compact backup"}
 SCHEDULE_FREQUENCIES = {"daily", "weekly", "monthly"}
 RETRY_SECONDS = 15 * 60
 
@@ -405,6 +406,7 @@ class Manager:
         if start:
             # Both production entry points hold the exclusive instance lock.
             self.cleanup_interrupted_backups()
+            self.cleanup_compact_workspace()
             threading.Thread(target=self.worker, daemon=True).start()
             threading.Thread(target=self.scheduler, daemon=True).start()
 
@@ -754,6 +756,18 @@ class Manager:
                 except (OSError, RuntimeError, ValueError):
                     continue
 
+    def cleanup_compact_workspace(self):
+        # Called only by the instance-lock holder before backup jobs start.
+        # Remove private compaction scratch directories, never backups.
+        for path in self.state_dir.glob("compact-*"):
+            try:
+                if (re.fullmatch(r"compact-[a-zA-Z0-9_]{8}",path.name)
+                        and not path.is_symlink() and path.is_dir()
+                        and path.stat().st_uid == os.getuid()):
+                    shutil.rmtree(path)
+            except OSError:
+                continue
+
     def prune(self, device, folder=None, location=None):
         """Retention applies only to the destination of the successful backup."""
         location = self.destination(device) if location is None else location
@@ -791,6 +805,80 @@ class Manager:
                         self.update(identity, "Failed", message=str(exc))
             finally:
                 self.q.task_done()
+
+    def compact_backup(self, device, tmp, folder, total, digest, stop, update):
+        """Use a verified raw image to make a smaller verified derivative.
+
+        Preserve the raw partial until the derivative is independently verified
+        on the chosen destination. No on-Pi changes, no silent NAS fallback.
+        """
+        from shrink import prepare_image, tools_available
+        if not tools_available() or total < GIB or total % 512:
+            return total, digest, {"compacted":False,"compaction_note":"Full verified image retained; compaction unavailable or unsafe."}
+        reduction=min(GIB,total//20)
+        target=((total-reduction)//512)*512
+        if target <= 0 or target >= total:
+            return total,digest,{}
+        def check():
+            if stop.is_set(): raise Cancelled("Backup cancelled")
+            if free_space(self.state_dir)<MIN_FREE:
+                raise RuntimeError("Not enough local working space for compaction.")
+        def emit(event):
+            check()
+            update("Compacting",event.get("done",0),event.get("total",0),event.get("speed",0))
+        candidate=None
+        try:
+            check()
+            # Uncompressed workspace stays on the Mac; the NAS remains the
+            # selected destination. A collision never overwrites an image.
+            with tempfile.TemporaryDirectory(prefix="compact-",dir=self.state_dir) as work:
+                source=tmp if isinstance(tmp,Path) else folder.path/tmp.name
+                req={"image":str(source),"bytes":total,"compressed":tmp.stat().st_size,
+                     "sha256":digest,"disk":{"size":target,"block":512}}
+                fitted=prepare_image(req,work,emit,check=check,pinned_source=tmp)
+                if fitted["bytes"] >= total:
+                    raise ValueError("Compaction did not reduce the image.")
+                if free_space(folder)<fitted["compressed"]+MIN_FREE:
+                    raise RuntimeError("Not enough space for verified compact copy.")
+                name=backup_filename(device["name"])
+                candidate=folder/(name+".partial")
+                if any(x.exists() or x.is_symlink() for x in
+                       (candidate,folder/name,folder/(name+".json"))):
+                    candidate=None
+                    raise RuntimeError("Compaction filename collision.")
+                with Path(fitted["image"]).open("rb") as source_file,candidate.open("xb") as out:
+                    while True:
+                        check()
+                        if free_space(folder)<MIN_FREE:
+                            raise RuntimeError("Not enough destination space for compaction.")
+                        data=source_file.read(BUFFER)
+                        if not data: break
+                        out.write(data)
+                    out.flush()
+                    os.fsync(out.fileno())
+                if candidate.stat().st_size!=fitted["compressed"]:
+                    raise ValueError("Compact copy size mismatch.")
+                update("Verifying compact backup",0,fitted["bytes"])
+                verify_image(candidate,fitted["bytes"],fitted["sha256"],
+                             lambda stage,done,total,speed:update("Verifying compact backup",done,total,speed),stop)
+            check()
+            if isinstance(folder,Path):self.check_storage()
+            candidate.replace(tmp)
+            candidate=None
+            return fitted["bytes"],fitted["sha256"],{"compacted":True,"original_raw_bytes":total,"original_sha256_uncompressed":digest}
+        except Cancelled: raise
+        except Exception as exc:
+            if stop.is_set(): raise Cancelled("Backup cancelled") from exc
+            # The original verified partial was not modified.
+            self.log(device,"Compaction skipped",str(exc))
+            return total,digest,{"compacted":False,"compaction_note":"Full verified image retained; compaction unavailable or unsafe."}
+        finally:
+            if candidate is not None:
+                try:
+                    if isinstance(folder,Path):self.check_storage()
+                    candidate.unlink(missing_ok=True)
+                except (OSError,RuntimeError) as exc:
+                    self.log(device,"Cleanup warning",str(exc))
 
     def run_job(self, identity):
         with self.lock:
@@ -851,6 +939,7 @@ class Manager:
             digest = read_image(device,tmp,info["bytes"],update,stop,folder)
             update("Verifying",0,info["bytes"])
             verify_image(tmp, info["bytes"],digest,update,stop)
+            raw_bytes,digest,compact_meta=self.compact_backup(device,tmp,folder,info["bytes"],digest,stop,update)
             # Atomically cross the cancellation boundary. Once Finishing begins,
             # the verified image must be committed and retention may run.
             with self.lock:
@@ -858,8 +947,11 @@ class Manager:
                     raise Cancelled("Backup cancelled")
                 self.update(identity,"Finishing",info["bytes"],info["bytes"],message="Saving verified image and applying retention")
             meta = {"file":path.name, "device_id":identity, "device_name":device["name"], "created":now(),
-                    "disk":info["disk"], "raw_bytes":info["bytes"], "compressed_bytes":tmp.stat().st_size,
+                    "disk":info["disk"], "raw_bytes":raw_bytes, "compressed_bytes":tmp.stat().st_size,
                     "sha256_uncompressed":digest, "verified":True, "method":"non-atomic live disk image"}
+            meta.update(compact_meta)
+            if compact_meta.get("compacted"):
+                meta["method"]="verified compacted live disk image"
             if device.get("destination") == "both":
                 meta.update(replicate_to=device["nas_url"], replication_complete=False,
                             replica_keep=device.get("nas_keep", device["keep"]))
@@ -869,6 +961,10 @@ class Manager:
             atomic_json(path.with_name(path.name+".json"),meta)
             warnings = self.prune(device, folder, location)
             msg = "Image saved and SHA-256 verified."
+            if compact_meta.get("compacted"):
+                msg = f"Compact image saved and SHA-256 verified; requires {raw_bytes:,} bytes."
+            elif compact_meta.get("compaction_note"):
+                msg += " "+compact_meta["compaction_note"]
             if device.get("destination") == "both":
                 msg += " NAS copy pending; it will run automatically."
             if warnings:

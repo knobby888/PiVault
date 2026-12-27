@@ -1,4 +1,4 @@
-"""Local macOS restore. Only the explicitly authorized Terminal worker opens raw media."""
+"""Local macOS restore. Only the explicitly authorized worker opens raw media."""
 import argparse
 import contextlib
 import fcntl
@@ -10,6 +10,7 @@ from pathlib import Path
 import plistlib
 import re
 import shlex
+import socket
 import stat
 import struct
 import subprocess
@@ -310,6 +311,68 @@ def launch_terminal(request, job):
         path.unlink(missing_ok=True)
         raise
 
+def launch_native(request,job):
+    if sys.platform!="darwin" or os.geteuid()==0 or not JOB.fullmatch(job):
+        raise ValueError("Native authorization requires the normal macOS user.")
+    subprocess.Popen([sys.executable,str(HERE),"--authorize",str(request),job],
+                     stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL,start_new_session=True)
+
+def native_authorize(req,emit):
+    """macOS owns the password prompt; a private socket carries progress only.
+
+    The privileged worker still reads the exact request via stdin, validates
+    the target and performs its own SHA-256 checks. No password is passed
+    through Python, stored, or captured. No root-owned status files.
+    """
+    with tempfile.TemporaryDirectory(prefix="pv-auth-",dir="/tmp") as directory:
+        endpoint=str(Path(directory)/"progress.sock")
+        with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as server:
+            server.bind(endpoint)
+            os.chmod(endpoint,0o600)
+            server.listen(1)
+            server.settimeout(.5)
+            command="printf '%s' "+shlex.quote(json.dumps(req))+" | "+shlex.join(
+                [sys.executable,"-I",str(HERE),"--worker","--progress-socket",endpoint])
+            script='on run argv\n do shell script (item 1 of argv) with administrator privileges\nend run'
+            proc=subprocess.Popen(["/usr/bin/osascript","-e",script,command],
+                                  stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
+            conn=None
+            complete=None
+            failure=None
+            try:
+                # A cancelled/denied prompt starts no privileged writer.
+                while conn is None:
+                    try: conn,_=server.accept()
+                    except socket.timeout:
+                        if proc.poll() is not None: break
+                        if time.time()>req["expiry"]:
+                            raise TimeoutError("Administrator approval expired.")
+                if conn is not None:
+                    with conn,conn.makefile("r",encoding="utf-8") as lines:
+                        for line in lines:
+                            item=json.loads(line)
+                            if item.get("stage")=="Complete":complete=item
+                            elif item.get("stage")=="Failed":failure=item.get("message")
+                            else:emit(item)
+                stdout,stderr=proc.communicate(timeout=30)
+                if proc.returncode!=0 or complete is None:
+                    if conn is None and "-128" in stderr:
+                        return {"stage":"Cancelled","message":"Administrator approval cancelled."}
+                    raise RuntimeError(failure or stderr.strip()[-1000:] or "Native administrator approval failed.")
+                return complete
+            finally:
+                # Never kill a running disk writer as a timeout workaround.
+                # Only a still-pending approval with no connected worker is
+                # safe to terminate here. Once connected wait for it to exit.
+                if proc.poll() is None and conn is None:
+                    proc.terminate()
+                    with contextlib.suppress(Exception):proc.communicate(timeout=5)
+                elif proc.poll() is None:
+                    # Keep the application job lock until the writer exits, even
+                    # if a progress/status communication error occurs.
+                    proc.communicate()
+
 class Restore:
     def __init__(self,manager):
         self.m=manager
@@ -344,7 +407,7 @@ class Restore:
     def prepare(self,body):
         with self.m.lock,self.lockfile.open("a") as guard:
             try: fcntl.flock(guard,fcntl.LOCK_EX|fcntl.LOCK_NB)
-            except BlockingIOError: raise ValueError("A restore is already running in Terminal.")
+            except BlockingIOError: raise ValueError("A restore is already running.")
             # We own the lock. Only a still-pending request (not a stale
             # crashed worker's status) can prevent a new request.
             if self.status().get("stage")=="Awaiting authorization" or any(self.m.is_active(d["id"]) for d in self.m.devices):
@@ -355,19 +418,22 @@ class Restore:
             disk=next((d for d in self.disks() if d["id"]==body.get("disk") and d["registry"]==body.get("registry")),None)
             if not disk: raise ValueError("Card changed or is not eligible. Scan again.")
             if body.get("confirm")!="ERASE "+disk["id"]: raise ValueError("Type the exact erase confirmation.")
-            req={"job":uuid.uuid4().hex,"disk":disk,"bytes":meta["raw_bytes"],
+            mode=body.get("authorization","terminal")
+            if mode not in ("native","terminal"):raise ValueError("Invalid authorization mode.")
+            req={"job":uuid.uuid4().hex,"disk":disk,"bytes":meta["raw_bytes"],"authorization":mode,
                  "sha256":meta["sha256_uncompressed"],"compressed":meta["compressed_bytes"],
                  "image":str(self.m.source_path(device,meta)),"state":str(self.m.state_dir),
                  "expiry":time.time()+1200}
             if body.get("shrink") is True and req["bytes"] > disk["size"]:
                 from shrink import tools_available
                 if not tools_available():
-                    raise ValueError("Fit-to-card tools are not installed. Use the complete Beta 11 Mac build.")
+                    raise ValueError("Fit-to-card tools are not installed. Use the complete Pi Vault Mac build.")
                 req["shrink"]=True
             valid_request(req)
             atomic(self.request,req)
             atomic(self.status_file,{"job":req["job"],"stage":"Awaiting authorization","done":0,
-                "total":req["bytes"],"speed":0,"message":"Opening Mac Terminal automatically for administrator approval.",
+                "total":req["bytes"],"speed":0,"authorization":mode,
+                "message":"Preparing native macOS administrator approval." if mode=="native" else "Opening Mac Terminal automatically for administrator approval.",
                 "target":disk["id"],"name":disk["name"],
                 "source_name":meta.get("device_name") or device["name"],
                 "source_file":meta["file"],
@@ -377,14 +443,14 @@ class Restore:
         # Release the lock before launching Terminal: the authorized client
         # must acquire this same lock. The pending request reserves the job.
         try:
-            launch_terminal(self.request,req["job"])
+            (launch_native if mode=="native" else launch_terminal)(self.request,req["job"])
         except Exception as exc:
             with self.m.lock,self.lockfile.open("a") as guard:
                 try:
                     fcntl.flock(guard,fcntl.LOCK_EX|fcntl.LOCK_NB)
                     state=self.status()
                     if state.get("job")==req["job"] and state.get("stage")=="Awaiting authorization":
-                        state.update(stage="Failed",message="Could not open Terminal automatically: "+str(exc))
+                        state.update(stage="Failed",message="Could not start administrator approval: "+str(exc))
                         atomic(self.status_file,state)
                 except BlockingIOError:
                     pass
@@ -394,7 +460,7 @@ class Restore:
     def cancel(self):
         with self.m.lock,self.lockfile.open("a") as lock:
             try: fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-            except BlockingIOError: raise ValueError("Restore is running in Terminal; do not unplug the card.")
+            except BlockingIOError: raise ValueError("Restore is running; do not unplug the card.")
             s=self.status()
             if s.get("stage")!="Awaiting authorization": raise ValueError("No pending request.")
             s.update(stage="Cancelled",message="Pending request cancelled.")
@@ -435,6 +501,13 @@ def authorize(request,job):
                 req["expiry"]=time.time()+1200
                 valid_request(req)
                 matching_disk(req["disk"],[Path("/"),Path(req["image"]),Path(req["original_image"]),directory,HERE],req["bytes"])
+            if req.get("authorization")=="native":
+                emit({"stage":"Authorizing","message":"Approve the macOS administrator dialog. No Terminal window is needed."})
+                try:
+                    emit(native_authorize(req,emit))
+                except Exception as exc:
+                    raise RuntimeError(str(exc)+" Native approval failed; rescan the card and choose Terminal approval to retry. Do not remove the card until the job stops.") from exc
+                return
             print("Enter the Mac administrator password to authorize. You may minimize this window afterwards.")
             emit({"stage":"Authorizing","message":"Enter your Mac administrator password in the Terminal window that opened automatically."})
             # sudo reads its password from the terminal, not the piped request.
@@ -463,22 +536,49 @@ def main():
     p=argparse.ArgumentParser()
     p.add_argument("--authorize",nargs=2)
     p.add_argument("--worker",action="store_true")
+    p.add_argument("--progress-socket")
     a=p.parse_args()
     os.umask(0o077)
     if a.worker:
+        connection=None
+        output=None
         try:
-            # Serialize privileged writers even across dashboard instances.
             if sys.platform!="darwin" or os.geteuid()!=0: raise ValueError("Not an authorized macOS writer.")
+            if a.progress_socket:
+                # Only the per-job private Unix socket, never a caller-selected
+                # regular output file that root could overwrite.
+                endpoint=Path(a.progress_socket)
+                if (endpoint.name!="progress.sock" or endpoint.parent.parent!=Path("/tmp")
+                        or not re.fullmatch(r"pv-auth-[a-zA-Z0-9_]{8}",endpoint.parent.name)
+                        or not stat.S_ISSOCK(endpoint.lstat().st_mode)):
+                    raise ValueError("Invalid progress socket.")
+                connection=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM)
+                connection.connect(str(endpoint))
+                output=connection.makefile("w",encoding="utf-8")
+            def emit_worker(e):
+                if output is not None:
+                    # If the UI disappears, finish/verify the already authorised
+                    # write rather than interrupting it halfway through.
+                    with contextlib.suppress(OSError):
+                        output.write(json.dumps(e)+"\n");output.flush()
+                else: print(json.dumps(e),flush=True)
             fd=os.open("/var/run/pi-vault-restore.lock",os.O_CREAT|os.O_WRONLY|os.O_NOFOLLOW,0o600)
             with os.fdopen(fd,"w") as lock:
                 fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
                 req=json.load(sys.stdin)
-                worker(req,lambda e:print(json.dumps(e),flush=True))
+                worker(req,emit_worker)
         except (Exception,KeyboardInterrupt) as exc:
             message=str(exc) or "Interrupted"
             print(message,file=sys.stderr)
-            print(json.dumps({"stage":"Failed","message":message}),flush=True)
+            if output is not None:
+                with contextlib.suppress(OSError):
+                    output.write(json.dumps({"stage":"Failed","message":message})+"\n");output.flush()
+            else: print(json.dumps({"stage":"Failed","message":message}),flush=True)
             sys.exit(1)
+        finally:
+            if output:
+                with contextlib.suppress(OSError):output.close()
+            if connection:connection.close()
     elif a.authorize:
         authorize(Path(a.authorize[0]),a.authorize[1])
     else: p.error("Use the Restore tab to generate a request.")

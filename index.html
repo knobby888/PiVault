@@ -62,9 +62,11 @@
         <p id="restore-disk-details">Pi Vault lists clearly identified writable removable media, including supported built-in SD readers.</p>
         <div class="form-divider"></div>
         <div id="restore-fit-area" hidden>
-          <label class="switch-label"><input id="restore-fit" type="checkbox"> Safely fit compatible backup to this smaller card</label>
+          <label class="switch-label"><input id="restore-fit" type="checkbox"><span>Safely fit compatible backup to this smaller card</span></label>
           <p>Pi Vault checks and shrinks a temporary copy of a standard Raspberry Pi FAT + ext filesystem image. The original stays unchanged. Requires local working space and may take several minutes. Unsupported layouts or filesystems that cannot fit are refused before erasing the card.</p>
         </div>
+        <label for="restore-auth-mode">Administrator approval</label>
+        <select id="restore-auth-mode"><option value="native">macOS password window</option><option value="terminal">Terminal (compatibility fallback)</option></select>
         <label for="restore-confirm">Type the erase confirmation shown below</label>
         <input id="restore-confirm" autocomplete="off" placeholder="ERASE disk…" type="text">
         <p id="restore-confirm-hint">Select a destination first.</p>
@@ -76,8 +78,8 @@
         <div id="restore-status" class="restore-status" role="status" aria-live="polite">No restore in progress.</div>
         <div id="restore-progress-wrap" hidden><div class="progress-top"><b id="restore-percent">0%</b><span id="restore-bytes"></span></div><div class="progressbar"><div id="restore-bar"></div></div><p id="restore-rate"></p></div>
         <div id="restore-authorization" hidden>
-          <h3>Approve in Terminal</h3>
-          <p>A Terminal window opens automatically. Enter your Mac administrator password when prompted. No copying or pasting is required. Minimize the window afterwards; keep it open until restoration completes.</p>
+          <h3 id="restore-auth-title">Approve on your Mac</h3>
+          <p id="restore-auth-message">Approve the macOS administrator dialog to continue. No Terminal is needed.</p>
           <div class="actions"><button class="danger" id="restore-cancel">Cancel pending restore</button></div>
         </div>
         <div class="restore-steps"><h3>What happens next</h3><ol><li>Read and verify the entire compressed backup. If selected, prepare and check a fitted copy first.</li><li>Check the selected disk again and unmount it.</li><li>Write the image directly to the SD card.</li><li>Flush and read back the written bytes for SHA-256 verification.</li></ol><p>After a successful restore, test the card in your Pi before relying on it. Keep the original card safe.</p></div>
@@ -187,7 +189,7 @@
     <div class="panel setup-panel"><h2>Backup location</h2><p>Choose Mac storage, a local SMB NAS share, or both separately for each Pi in Edit. The default Mac storage location is below. NAS images are saved in the PiVault folder on the selected share.</p><div class="path" id="storage-path">Loading…</div><p>Use Finder → Go → Go to Folder to open a path. Do not delete image sidecar JSON files if you want their backups listed here.</p></div>
     <div class="panel setup-panel"><h2>Restore a Pi</h2><p>Use the new <strong>Restore</strong> tab for guided card detection, authorization, writing and full read-back verification. The manual Raspberry Pi Imager method below remains available.</p><ol><li>Find the desired <code>.img.gz</code> and its <code>.json</code> sidecar in Backup history.</li><li>Decompress a copy of the image with <code>gzip -dc</code> in Terminal; allow room for the original disk size.</li><li>Open Raspberry Pi Imager, choose <strong>Use custom</strong> and select the decompressed <code>.img</code>.</li><li>Write it to a blank SD card at least as large in actual bytes as the original disk. Double-check the destination: writing erases it.</li><li>Try the recovered card on a spare Pi or with the original Pi disconnected to avoid duplicate identities.</li></ol><p>See the included README for exact commands, scheduled backup setup and limitations.</p></div>
   </section>
-  <footer>Pi Vault v2.0 beta 11 <span>•</span> No cloud services <span>•</span> Local SSH backups</footer>
+  <footer>Pi Vault v2.0 beta 12 <span>•</span> No cloud services <span>•</span> Local SSH backups</footer>
 </main>
 <div id="device-modal-backdrop" class="device-modal-backdrop" hidden></div>
 <dialog id="device-dialog" role="dialog" aria-modal="true" aria-labelledby="dialog-heading">

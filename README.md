@@ -29,7 +29,7 @@ The native app is ad-hoc signed, not Apple Developer ID signed or notarized. No 
 2. Stop the old version:
    - For the v2 beta, choose **Pi Vault → Stop Backup Service and Quit…**. Keep your start-at-login preference if you want it to remain enabled.
    - For v1.2.1, double-click **Remove Background Service.command** if you installed its background service. Otherwise press Control-C in the old dashboard's Terminal window after jobs finish.
-3. Unzip the downloaded ZIP, then double-click the `PiVault-2.0.0-beta.11-x86_64.dmg` file.
+3. Unzip the downloaded ZIP, then double-click the `PiVault-2.0.0-beta.12-x86_64.dmg` file.
 4. Drag **Pi Vault.app** into **Applications**. If upgrading, replace the existing Pi Vault app. Eject the disk image.
 5. Open Pi Vault from Applications; optionally drag its icon to your Dock for easy access.
 6. If macOS reports an unidentified developer, first verify the download. On Big Sur, the per-app approval is in **System Preferences → Security & Privacy → General → Open Anyway**, if offered. Do not disable Gatekeeper or SIP. Do not open software that macOS identifies as malicious.
@@ -109,16 +109,16 @@ Update checks only read the public GitHub repository metadata (no backup data, k
 
 1. Finish active backup jobs. Insert the spare SD card in your Mac.
 2. Open Pi Vault's **Restore** tab and select a verified backup image.
-3. Click **Scan for SD cards** and select the correct removable card by name, disk identifier and exact byte capacity. It must be at least as large as the original source disk (same advertised size is not always enough).
+3. Click **Scan for SD cards** and select the correct removable card by name, disk identifier and exact byte capacity. It must hold the verified image, or you can select the safe fit-to-card option if eligible.
 4. Type the exact confirmation displayed by Pi Vault, for example `ERASE disk5`. Do not use the example unless it matches the actual selected card.
-5. Click **Start restore**. A Terminal window opens automatically. Enter your **Mac administrator password** at its sudo prompt — no commands need copying or pasting.
-6. Keep the Terminal window open (you may minimize it). Watch the progress in Pi Vault as it verifies the image, writes the card and reads back the data for post-write verification.
+5. Select **macOS password window** and click **Start restore**. Approve the system administrator dialog. If your Mac denies native raw-disk access, retry with **Terminal (compatibility fallback)** after the failed job stops.
+6. If using the Terminal fallback, keep its window open (you may minimize it). Watch the progress in Pi Vault as it verifies the image, writes the card and reads back the data for post-write verification.
 7. Wait for **Complete** and the eject result. If automatic eject fails, eject it through Finder or Disk Utility before removal. If macOS offers to initialize the Linux filesystem, choose **Ignore**, not Initialize.
 8. Test booting the replacement card in a compatible Pi, with the original card and original Pi kept safe. Avoid running two identical Pi installations simultaneously on the same network.
 
 **Built-in SD readers:** the recognized removable USB SD Card Reader is supported even when macOS reports its location as Internal. Other ambiguous readers may be intentionally excluded. Pi Vault excludes the internal system disk, APFS physical stores and disks holding its own files or backups. It independently rechecks target identity, capacity, sector geometry and removability before the administrator-authorized write. These protections do not replace careful card identification.
 
-**Permission errors:** the app automatically launches the existing sudo-based writer in Terminal, not a root-level backup service. Do not disable system security or grant broad permissions to fix a restore. Check the error, confirm the writer is running in Terminal and try a supported spare card/reader. If needed, use the proven v1.2.1 restore flow or [manual Raspberry Pi Imager recovery](https://github.com/knobby888/PiVault/blob/v1.2.1/README.md#restore-a-verified-image-on-a-spare-sd-card).
+**Permission errors:** the native administrator dialog is new in Beta 12; the proven sudo-based Terminal writer is available as an explicit fallback, not a root-level backup service. Do not disable system security or grant broad permissions to fix a restore. Check the error, choose Terminal approval and try a supported spare card/reader. If needed, use the proven v1.2.1 restore flow or [manual Raspberry Pi Imager recovery](https://github.com/knobby888/PiVault/blob/v1.2.1/README.md#restore-a-verified-image-on-a-spare-sd-card).
 
 ## Where your files are stored
 
@@ -184,3 +184,7 @@ local working space for the extracted temporary filesystem and compressed
 fitted copy, even with a NAS backup; a disk-full error aborts before writing.
 The native build includes the necessary ext tools from pinned upstream
 e2fsprogs source. See [MAC_APP.md](MAC_APP.md) for limitations.
+
+### Automatic compact backups (Beta 12)
+
+New compatible backups attempt to reduce the required card capacity by about 5%, up to 1 GiB, without changing the running Pi. Pi Vault prepares a temporary copy, checks its filesystem and verifies the resulting image before saving it. When space, layout or filesystem checks prevent safe compaction, the verified full-size image is retained instead. Existing backups are never rewritten. Compaction uses additional Mac working space and time, including for NAS-only backups. Both-location mode copies the verified result to the NAS. Actual fit depends on the source layout and used space; test a spare card before relying on any live backup.

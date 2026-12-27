@@ -139,6 +139,21 @@ class Integration(unittest.TestCase):
         self.launch_mock=self.launch.start()
     def tearDown(self):
         self.launch.stop();self.tmp.cleanup()
+    def test_native_approval_uses_no_terminal_launcher(self):
+        with mock.patch.object(self.m.restore,"disks",return_value=[CARD]),mock.patch.object(restore,"launch_native") as native:
+            result=self.m.restore.prepare({**self.body,"authorization":"native"})
+            self.assertEqual(result["authorization"],"native")
+            self.assertEqual(result["stage"],"Awaiting authorization")
+            native.assert_called_once_with(self.m.restore.request,result["job"])
+            self.launch_mock.assert_not_called()
+            self.assertEqual(json.loads(self.m.restore.request.read_text())["authorization"],"native")
+    def test_unknown_approval_mode_refused(self):
+        with mock.patch.object(self.m.restore,"disks",return_value=[CARD]),mock.patch.object(restore,"launch_native") as native:
+            with self.assertRaisesRegex(ValueError,"Invalid authorization"):
+                self.m.restore.prepare({**self.body,"authorization":"unknown"})
+            native.assert_not_called()
+            self.launch_mock.assert_not_called()
+
     def test_prepare_cancel_and_backup_gate(self):
         with mock.patch.object(self.m.restore,"disks",return_value=[CARD]):
             result=self.m.restore.prepare(self.body)
@@ -213,6 +228,47 @@ class Integration(unittest.TestCase):
         with mock.patch.object(self.m.restore,"disks",return_value=[CARD]):
             with self.assertRaises(ValueError):self.m.restore.prepare({**self.body,"confirm":"yes"})
             self.launch_mock.assert_not_called()
+
+class NativeApprovalTests(unittest.TestCase):
+    def setUp(self):
+        # The hosted Linux sandbox may deny Unix sockets. The Mac build
+        # runs these integration tests with real local sockets.
+        import socket
+        try:
+            with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM):
+                pass
+        except PermissionError:
+            self.skipTest("Unix domain sockets unavailable in this sandbox")
+    def test_native_progress_and_success_without_terminal(self):
+        # Simulate the OS-approved writer with an ordinary unprivileged process.
+        # Only the private socket is opened; no disk or AppleScript is invoked.
+        import subprocess,sys,shlex
+        popen=subprocess.Popen
+        req={"expiry":time.time()+10,"image":"/tmp/spaces & apostrophe's.img.gz"}
+        seen=[]
+        def launch(args,**kwargs):
+            self.assertEqual(args[0],"/usr/bin/osascript")
+            command=shlex.split(args[-1])
+            self.assertEqual(json.loads(command[2]),req)
+            endpoint=command[-1]
+            code=("import sys,socket,json; s=socket.socket(socket.AF_UNIX);"
+                  "s.connect(sys.argv[1]);"
+                  "s.sendall((json.dumps({'stage':'Writing','done':1})+'\\n'+"
+                  "json.dumps({'stage':'Complete','done':2})+'\\n').encode());s.close()")
+            return popen([sys.executable,"-c",code,endpoint],**kwargs)
+        with mock.patch.object(restore.subprocess,"Popen",side_effect=launch):
+            result=restore.native_authorize(req,seen.append)
+        self.assertEqual(seen,[{"stage":"Writing","done":1}])
+        self.assertEqual(result,{"stage":"Complete","done":2})
+
+    def test_native_cancel_does_not_launch_terminal(self):
+        import subprocess,sys
+        popen=subprocess.Popen
+        def launch(args,**kwargs):
+            return popen([sys.executable,"-c","import sys;print('User canceled. (-128)',file=sys.stderr);sys.exit(1)"],**kwargs)
+        with mock.patch.object(restore.subprocess,"Popen",side_effect=launch):
+            result=restore.native_authorize({"expiry":time.time()+10},lambda item:None)
+        self.assertEqual(result["stage"],"Cancelled")
 
 class TerminalLauncherTests(unittest.TestCase):
     def test_open_private_launcher(self):

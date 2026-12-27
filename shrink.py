@@ -57,18 +57,36 @@ def tools_available():
     return all((TOOLS / name).is_file() and os.access(TOOLS / name, os.X_OK)
                for name in ("e2fsck", "resize2fs"))
 
-def tool(name, args, allowed):
+def tool(name, args, allowed, check=None):
     if os.geteuid() == 0:
         raise ValueError("Filesystem preparation must use the normal Mac user.")
     if not tools_available():
-        raise ValueError("Fit-to-card tools are not installed. Use the complete Pi Vault Beta 11 Mac build.")
-    result = subprocess.run([str(TOOLS/name), *map(str,args)],
+        raise ValueError("Fit-to-card tools are not installed. Use the complete Pi Vault Mac build.")
+    if check: check()
+    proc = subprocess.Popen([str(TOOLS/name), *map(str,args)],
                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT, text=True, errors="replace",
                             env={"PATH":"/usr/bin:/bin", "LC_ALL":"C",
-                                 "E2FSCK_CONFIG":"/dev/null"}, timeout=7200)
-    if result.returncode not in allowed:
-        raise ValueError(f"{name} could not safely prepare the image (exit {result.returncode}): "+result.stdout[-1400:])
+                                 "E2FSCK_CONFIG":"/dev/null"})
+    deadline = time.monotonic()+7200
+    try:
+        while True:
+            if check: check()
+            if time.monotonic()>deadline:
+                raise TimeoutError("Filesystem tool timed out.")
+            try:
+                output,_=proc.communicate(timeout=.5)
+                break
+            except subprocess.TimeoutExpired:
+                continue
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            try: proc.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill();proc.communicate()
+    if proc.returncode not in allowed:
+        raise ValueError(f"{name} could not safely prepare the image (exit {proc.returncode}): "+output[-1400:])
 
 def emit_progress(emit, stage, done, total, start):
     emit({"stage":stage,"done":done,"total":total,"speed":done/max(time.monotonic()-start,.01)})
@@ -79,9 +97,15 @@ def sparse_write(f, data):
     else:
         f.write(data)
 
-def prepare_image(req, directory, emit):
+def prepare_image(req, directory, emit, check=None, pinned_source=None):
     """Return a new independently hashed gzip image request. No disk access."""
     directory = Path(directory)
+    check_cancel = check or (lambda: None)
+    def run_tool(name,args,allowed):
+        check_cancel()
+        if check is None: tool(name,args,allowed)
+        else: tool(name,args,allowed,check=check)
+        check_cancel()
     source_path = Path(req["image"])
     capacity = req["disk"]["size"]
     total = req["bytes"]
@@ -93,8 +117,13 @@ def prepare_image(req, directory, emit):
     sha = hashlib.sha256()
     start = last = time.monotonic()
     emit_progress(emit,"Checking and extracting backup",0,total,start)
-    fd = os.open(source_path,os.O_RDONLY|os.O_NOFOLLOW)
-    with os.fdopen(fd,"rb") as source, prefix.open("xb") as p, root.open("xb") as r:
+    # NAS backups must be opened through the existing pinned directory handle.
+    if pinned_source is None or isinstance(pinned_source,Path):
+        fd = os.open(source_path,os.O_RDONLY|os.O_NOFOLLOW)
+        source_file = os.fdopen(fd,"rb")
+    else:
+        source_file = pinned_source.open("rb")
+    with source_file as source, prefix.open("xb") as p, root.open("xb") as r:
         before = os.fstat(source.fileno())
         if not stat.S_ISREG(before.st_mode) or before.st_size != req["compressed"]:
             raise ValueError("Source is not the selected regular backup.")
@@ -105,6 +134,7 @@ def prepare_image(req, directory, emit):
             p.write(mbr)
             count = SECTOR
             while True:
+                check_cancel()
                 data = gz.read(CHUNK)
                 if not data:
                     break
@@ -132,7 +162,7 @@ def prepare_image(req, directory, emit):
     block, blocks = fs_geometry(root)
     # e2fsck/resize2fs operate on the extracted regular file, not a disk.
     emit({"stage":"Checking Linux filesystem","done":0,"total":0,"speed":0,"message":"Checking the temporary copy; the original is untouched."})
-    tool("e2fsck",["-f","-p",root],{0,1})
+    run_tool("e2fsck",["-f","-p",root],{0,1})
     block, blocks = fs_geometry(root)
     limit = min(length,capacity-offset)
     max_blocks = limit//block
@@ -140,7 +170,7 @@ def prepare_image(req, directory, emit):
         raise ValueError("Destination cannot hold the root filesystem.")
     if blocks > max_blocks:
         emit({"stage":"Shrinking Linux filesystem","done":0,"total":0,"speed":0,"message":"Resizing the temporary copy. This can take several minutes."})
-        tool("resize2fs",[root,max_blocks],{0})
+        run_tool("resize2fs",[root,max_blocks],{0})
     new_block,new_blocks = fs_geometry(root)
     if new_block != block or new_blocks*block > limit:
         raise ValueError("Resized filesystem does not fit the destination.")
@@ -148,7 +178,7 @@ def prepare_image(req, directory, emit):
     with root.open("r+b") as r:
         r.truncate(new_length)
     emit({"stage":"Checking resized filesystem","done":0,"total":0,"speed":0})
-    tool("e2fsck",["-f","-n",root],{0})
+    run_tool("e2fsck",["-f","-n",root],{0})
     # Preserve the MBR disk signature, boot partition and root start (PARTUUIDs).
     with prefix.open("r+b") as p:
         p.seek(462+5)
@@ -166,6 +196,7 @@ def prepare_image(req, directory, emit):
         for path in (prefix,root):
             with path.open("rb") as src:
                 for data in iter(lambda:src.read(CHUNK),b""):
+                    check_cancel()
                     gz.write(data)
                     digest.update(data)
                     count += len(data)

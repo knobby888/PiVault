@@ -42,6 +42,58 @@ class Tests(unittest.TestCase):
         identity=self.m.q.get_nowait()
         self.m.run_job(identity)
         return self.m.jobs[identity]["stage"]
+    def test_compaction_replaces_only_verified_derivative(self):
+        folder=self.m.folder(self.d);folder.mkdir(exist_ok=True)
+        raw=b"A"*20480
+        reduced=b"B"*19456
+        tmp=folder/"source.img.gz.partial"
+        tmp.write_bytes(gzip.compress(raw))
+        original=tmp.read_bytes()
+        digest=hashlib.sha256(raw).hexdigest()
+        def prepare(req,work,emit,**kwargs):
+            self.assertEqual(tmp.read_bytes(),original)
+            self.assertEqual(req["disk"]["size"],19456)
+            fit=pathlib.Path(work)/"fitted.img.gz"
+            fit.write_bytes(gzip.compress(reduced))
+            return {"image":str(fit),"bytes":len(reduced),"compressed":fit.stat().st_size,
+                    "sha256":hashlib.sha256(reduced).hexdigest()}
+        with mock.patch.object(app,"GIB",1024),mock.patch("shrink.tools_available",return_value=True),mock.patch("shrink.prepare_image",side_effect=prepare):
+            n,sha,meta=self.m.compact_backup(self.d,tmp,folder,len(raw),digest,threading.Event(),lambda *args:None)
+        self.assertEqual(n,len(reduced))
+        self.assertEqual(sha,hashlib.sha256(reduced).hexdigest())
+        self.assertTrue(meta["compacted"])
+        self.assertEqual(meta["original_raw_bytes"],len(raw))
+        self.assertEqual(gzip.decompress(tmp.read_bytes()),reduced)
+        self.assertEqual(list(folder.iterdir()),[tmp])
+
+    def test_compaction_verification_failure_preserves_full_image(self):
+        folder=self.m.folder(self.d);folder.mkdir(exist_ok=True)
+        raw=b"A"*20480
+        tmp=folder/"source.img.gz.partial";tmp.write_bytes(gzip.compress(raw))
+        original=tmp.read_bytes();digest=hashlib.sha256(raw).hexdigest()
+        def prepare(req,work,emit,**kwargs):
+            fit=pathlib.Path(work)/"fitted.img.gz"
+            fit.write_bytes(gzip.compress(b"B"*19456))
+            return {"image":str(fit),"bytes":19456,"compressed":fit.stat().st_size,"sha256":"0"*64}
+        with mock.patch.object(app,"GIB",1024),mock.patch("shrink.tools_available",return_value=True),mock.patch("shrink.prepare_image",side_effect=prepare):
+            n,sha,meta=self.m.compact_backup(self.d,tmp,folder,len(raw),digest,threading.Event(),lambda *args:None)
+        self.assertEqual((n,sha),(len(raw),digest))
+        self.assertFalse(meta["compacted"])
+        self.assertEqual(tmp.read_bytes(),original)
+        self.assertEqual(list(folder.iterdir()),[tmp])
+
+    def test_compaction_cancel_keeps_original_until_job_cleanup(self):
+        folder=self.m.folder(self.d);folder.mkdir(exist_ok=True)
+        raw=b"A"*20480;tmp=folder/"source.img.gz.partial";tmp.write_bytes(gzip.compress(raw))
+        original=tmp.read_bytes();stop=threading.Event()
+        def prepare(req,work,emit,check,**kwargs):
+            stop.set();check()
+        with mock.patch.object(app,"GIB",1024),mock.patch("shrink.tools_available",return_value=True),mock.patch("shrink.prepare_image",side_effect=prepare):
+            with self.assertRaises(app.Cancelled):
+                self.m.compact_backup(self.d,tmp,folder,len(raw),hashlib.sha256(raw).hexdigest(),stop,lambda *args:None)
+        self.assertEqual(tmp.read_bytes(),original)
+        self.assertEqual(list(folder.iterdir()),[tmp])
+
     def test_bulk_backup_defaults_and_legacy_settings(self):
         self.assertIs(self.d["include_in_backup_all"], True)
         # Existing Beta 7 configurations do not contain this field.

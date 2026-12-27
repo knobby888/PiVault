@@ -1,7 +1,7 @@
 "use strict";
 const $ = id => document.getElementById(id);
 const state = {devices:[], storage:{}, token:""};
-const active = new Set(["Queued","Connecting","Imaging","Verifying","Finishing","Checking","Copying to NAS","Verifying NAS"]);
+const active = new Set(["Queued","Connecting","Imaging","Verifying","Finishing","Checking","Copying to NAS","Verifying NAS","Compacting","Verifying compact backup"]);
 let view = "overview";
 let alertTimer;
 let dialogOpener;
@@ -239,6 +239,8 @@ function backupIdentityCell(d,b){
  td.append(element("small","backup-current",name!==d.name?"Now: "+d.name+" · "+d.host:d.host));
  td.append(element("small","backup-filename",b.file));
  td.append(element("small","backup-current",b.location==="local"||!b.location?"Mac storage":b.location));
+ if(b.compacted===true)td.append(element("small","backup-current","Compact image"));
+ else if(b.compaction_note)td.append(element("small","backup-current","Full-size image retained"));
  return td;
 }
 function restoreChoices(){
@@ -320,7 +322,7 @@ function renderRestore(){
  $("restore-disk-details").textContent=disk?disk.size.toLocaleString()+" bytes · "+(image?(fits?"Capacity compatible":canFit?"Short by "+(image.b.raw_bytes-disk.size).toLocaleString()+" bytes ("+size(image.b.raw_bytes-disk.size)+"). Fit-to-card can attempt a safe resize.":"Incompatible block size"):"Select a backup to check capacity"):"Only verified writable removable disks are eligible.";
  $("restore-confirm-hint").textContent=disk?"Type ERASE "+disk.id+" (all existing card contents will be lost).":"Select a destination first.";
  $("restore-prepare").disabled=busy||other||restorePreparing||!(fits||willFit)||confirmEl.value!=="ERASE "+disk?.id;
- diskEl.disabled=confirmEl.disabled=busy||restorePreparing;
+ diskEl.disabled=confirmEl.disabled=$("restore-auth-mode").disabled=busy||restorePreparing;
  $("restore-scan").disabled=busy||restoreScanning||restorePreparing;
  const previous=state.restore||{};
  const sameSelection=image&&disk&&previous.source_file===image.b.file&&previous.source_location===(image.b.location||"local")&&previous.target===disk.id&&previous.target_registry===disk.registry;
@@ -336,6 +338,9 @@ function renderRestore(){
  $("restore-bytes").textContent=size(r.done||0)+" / "+size(r.total||0);
  $("restore-rate").textContent=r.speed>0?size(r.speed)+"/s · ~"+Math.ceil((r.total-r.done)/r.speed/60)+" min remaining in this stage":"";
  $("restore-authorization").hidden=!["Authorizing","Awaiting authorization"].includes(r.stage);
+ const terminal=r.authorization==="terminal";
+ $("restore-auth-title").textContent=terminal?"Approve in Terminal":"Approve on your Mac";
+ $("restore-auth-message").textContent=terminal?"Enter your Mac administrator password in Terminal. Keep that window open (you may minimize it).":"Approve the macOS administrator dialog when it appears. Pi Vault displays progress without Terminal.";
  $("restore-cancel").hidden=r.stage!=="Awaiting authorization";
 }
 for(const id of ["restore-device","restore-location","restore-search"]){
@@ -354,7 +359,7 @@ $("restore-prepare").addEventListener("click",async()=>{
  const disk=restoreDisks.find(d=>d.id+"|"+d.registry===$("restore-disk").value);
  if(!image||!disk)return;
  restorePreparing=true;renderRestore();
- try{state.restore=await api("/api/restore/prepare",{device:image.d.id,file:image.b.file,location:image.b.location||"local",disk:disk.id,registry:disk.registry,shrink:$("restore-fit").checked,confirm:$("restore-confirm").value});$("restore-confirm").value="";}
+ try{state.restore=await api("/api/restore/prepare",{device:image.d.id,file:image.b.file,location:image.b.location||"local",disk:disk.id,registry:disk.registry,shrink:$("restore-fit").checked,authorization:$("restore-auth-mode").value,confirm:$("restore-confirm").value});$("restore-confirm").value="";}
  catch(e){notice(e.message);}finally{restorePreparing=false;renderRestore();}
 });
 $("restore-cancel").addEventListener("click",async()=>{try{await api("/api/restore/cancel",{});await refresh();}catch(e){notice(e.message);}});

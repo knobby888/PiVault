@@ -57,3 +57,8 @@ body.device-modal-open{overflow:hidden}
 .storage-locations{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:12px}
 .storage-location{padding:14px;min-width:0;overflow-wrap:anywhere}
 .storage-location p{font-size:13px;margin:6px 0}
+
+/* Restore options: keep the checkbox and wrapping text within the card. */
+#restore-fit-area .switch-label{display:flex;align-items:flex-start;gap:10px;margin-bottom:12px;min-width:0}
+#restore-fit-area #restore-fit{width:18px;height:18px;flex:0 0 18px;padding:0;margin:2px 0 0}
+#restore-fit-area .switch-label span{min-width:0;overflow-wrap:anywhere}

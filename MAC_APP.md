@@ -1,4 +1,4 @@
-# Pi Vault 2.0 beta 11 — macOS application
+# Pi Vault 2.0 beta 12 — macOS application
 
 **Keep v1.2.1 as your tested recovery option.** The image format and raw-card writer are unchanged; SSH cancellation is improved. The native interface and bundled Python require real Mac
 testing, especially SD-card permissions. Do not erase an original Pi card.
@@ -28,7 +28,7 @@ testing, especially SD-card permissions. Do not erase an original Pi card.
   partials; on service start, abandoned recognised partials are cleaned up and logged.
   Unverified final images without metadata are left untouched and cannot be restored.
 - Restore works as before: select image/card, enter the exact erase phrase, approve
-  your Mac password in the automatically opened Terminal window, and wait for verification.
+  the macOS administrator dialog (or select Terminal compatibility fallback), and wait for verification.
 - Close the main window to keep the macOS menu bar monitor running. **Quit Pi Vault**
   exits the monitor but leaves the backup service active.
 - **Launch Pi Vault at login** is an optional menu toggle, off by default. When enabled,
@@ -90,7 +90,7 @@ Restore page shows the exact byte shortfall. Enable **Safely fit compatible
 backup to this smaller card**, enter the usual erase phrase and start the
 restore. Pi Vault verifies the original gzip image, prepares a temporary copy
 on your Mac, checks its ext filesystem, shrinks it if needed and checks it
-again. Only then does Terminal request administrator approval to write.
+again. Only then is administrator approval requested to write.
 The usual removable-disk checks, full write and SHA-256 read-back verification
 still apply. The verified original backup is never changed.
 
@@ -110,3 +110,9 @@ archive for macOS 11.0, includes the source/license, and runs an offline ext4
 file-preservation test. No Homebrew installation is required in the completed
 Mac build. The login menu is now **Launch Pi Vault at login**; existing
 settings and scheduling behaviour are unchanged.
+
+## Beta 12 — compact backups and native approval
+
+New compatible images automatically attempt safe offline compaction by up to 1 GiB (about 5% for smaller images). The original verified full image is retained if preparation or derivative verification fails. No existing images, Pi settings or retention preferences are changed. Mac working space is required even with a NAS destination. The Restore layout also wraps the fit-to-card label correctly.
+
+Native macOS administrator approval is the default in Restore. On macOS versions or configurations that deny raw-disk access from the system dialog, select Terminal (compatibility fallback) and retry after the failed job stops. Native approval must still be validated on the actual Mac.
