@@ -56,7 +56,7 @@ final class PiVaultApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNav
     private var showUpdateResult = false
     private var availableUpdate: UpdateInfo?
     private let defaults = UserDefaults.standard
-    private var installedVersion: String { Bundle.main.object(forInfoDictionaryKey: "PiVaultVersion") as? String ?? "2.0.0-beta.12" }
+    private var installedVersion: String { Bundle.main.object(forInfoDictionaryKey: "PiVaultVersion") as? String ?? "2.0.0-beta.13" }
     private var autoUpdates: Bool { defaults.bool(forKey: "AutoCheckUpdates") }
     private let statusSession: URLSession = {
         let config = URLSessionConfiguration.ephemeral

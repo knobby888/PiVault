@@ -340,7 +340,7 @@ function renderRestore(){
  $("restore-authorization").hidden=!["Authorizing","Awaiting authorization"].includes(r.stage);
  const terminal=r.authorization==="terminal";
  $("restore-auth-title").textContent=terminal?"Approve in Terminal":"Approve on your Mac";
- $("restore-auth-message").textContent=terminal?"Enter your Mac administrator password in Terminal. Keep that window open (you may minimize it).":"Approve the macOS administrator dialog when it appears. Pi Vault displays progress without Terminal.";
+ $("restore-auth-message").textContent=terminal?"Enter your Mac administrator password in Terminal. Keep that window open (you may minimize it).":"Enter your Mac login password in the Pi Vault password window. Keep the background Terminal session running until the restore finishes.";
  $("restore-cancel").hidden=r.stage!=="Awaiting authorization";
 }
 for(const id of ["restore-device","restore-location","restore-search"]){

@@ -139,7 +139,7 @@ class Integration(unittest.TestCase):
         self.launch_mock=self.launch.start()
     def tearDown(self):
         self.launch.stop();self.tmp.cleanup()
-    def test_native_approval_uses_no_terminal_launcher(self):
+    def test_native_approval_selects_graphical_launcher(self):
         with mock.patch.object(self.m.restore,"disks",return_value=[CARD]),mock.patch.object(restore,"launch_native") as native:
             result=self.m.restore.prepare({**self.body,"authorization":"native"})
             self.assertEqual(result["authorization"],"native")
@@ -147,6 +147,24 @@ class Integration(unittest.TestCase):
             native.assert_called_once_with(self.m.restore.request,result["job"])
             self.launch_mock.assert_not_called()
             self.assertEqual(json.loads(self.m.restore.request.read_text())["authorization"],"native")
+    def test_graphical_approval_runs_same_verified_worker(self):
+        with mock.patch.object(self.m.restore,"disks",return_value=[CARD]),mock.patch.object(restore,"launch_native"):
+            result=self.m.restore.prepare({**self.body,"authorization":"native"})
+        caf=mock.Mock()
+        writer=mock.Mock()
+        writer.stdout=iter([json.dumps({"stage":"Writing card","done":512}),json.dumps({"stage":"Complete","message":"Verified"})])
+        writer.wait.return_value=0
+        with mock.patch.object(restore.sys,"platform","darwin"),mock.patch.object(restore.os,"geteuid",return_value=501),mock.patch.object(restore.os,"access",return_value=True),mock.patch.object(restore,"matching_disk"),mock.patch.object(restore.subprocess,"Popen",side_effect=[caf,writer]) as popen:
+            restore.authorize(self.m.restore.request,result["job"])
+        args=popen.call_args_list[1].args[0]
+        self.assertEqual(args[:3],["/usr/bin/sudo","-k","-A"])
+        payload=json.loads(writer.stdin.write.call_args.args[0])
+        self.assertEqual(payload["sha256"],DIGEST)
+        self.assertEqual(payload["disk"],CARD)
+        self.assertEqual(payload["bytes"],len(DATA))
+        self.assertNotIn("password",payload)
+        self.assertEqual(self.m.restore.status()["stage"],"Complete")
+
     def test_unknown_approval_mode_refused(self):
         with mock.patch.object(self.m.restore,"disks",return_value=[CARD]),mock.patch.object(restore,"launch_native") as native:
             with self.assertRaisesRegex(ValueError,"Invalid authorization"):
@@ -230,45 +248,32 @@ class Integration(unittest.TestCase):
             self.launch_mock.assert_not_called()
 
 class NativeApprovalTests(unittest.TestCase):
-    def setUp(self):
-        # The hosted Linux sandbox may deny Unix sockets. The Mac build
-        # runs these integration tests with real local sockets.
-        import socket
-        try:
-            with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM):
-                pass
-        except PermissionError:
-            self.skipTest("Unix domain sockets unavailable in this sandbox")
-    def test_native_progress_and_success_without_terminal(self):
-        # Simulate the OS-approved writer with an ordinary unprivileged process.
-        # Only the private socket is opened; no disk or AppleScript is invoked.
-        import subprocess,sys,shlex
-        popen=subprocess.Popen
-        req={"expiry":time.time()+10,"image":"/tmp/spaces & apostrophe's.img.gz"}
-        seen=[]
-        def launch(args,**kwargs):
-            self.assertEqual(args[0],"/usr/bin/osascript")
-            command=shlex.split(args[-1])
-            self.assertEqual(json.loads(command[2]),req)
-            endpoint=command[-1]
-            code=("import sys,socket,json; s=socket.socket(socket.AF_UNIX);"
-                  "s.connect(sys.argv[1]);"
-                  "s.sendall((json.dumps({'stage':'Writing','done':1})+'\\n'+"
-                  "json.dumps({'stage':'Complete','done':2})+'\\n').encode());s.close()")
-            return popen([sys.executable,"-c",code,endpoint],**kwargs)
-        with mock.patch.object(restore.subprocess,"Popen",side_effect=launch):
-            result=restore.native_authorize(req,seen.append)
-        self.assertEqual(seen,[{"stage":"Writing","done":1}])
-        self.assertEqual(result,{"stage":"Complete","done":2})
-
-    def test_native_cancel_does_not_launch_terminal(self):
-        import subprocess,sys
-        popen=subprocess.Popen
-        def launch(args,**kwargs):
-            return popen([sys.executable,"-c","import sys;print('User canceled. (-128)',file=sys.stderr);sys.exit(1)"],**kwargs)
-        with mock.patch.object(restore.subprocess,"Popen",side_effect=launch):
-            result=restore.native_authorize({"expiry":time.time()+10},lambda item:None)
-        self.assertEqual(result["stage"],"Cancelled")
+    def test_graphical_launcher_uses_background_terminal(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            request=Path(tmp)/"restore-request.json"
+            job="a"*32
+            with mock.patch.object(restore.sys,"platform","darwin"),mock.patch.object(restore.os,"geteuid",return_value=501),mock.patch.object(restore.os,"access",return_value=True),mock.patch.object(restore.subprocess,"run") as run:
+                restore.launch_native(request,job)
+                path=restore.launcher_path(request.parent,job)
+                self.assertEqual(path.stat().st_mode&0o777,0o700)
+                self.assertEqual(run.call_args.args[0],["/usr/bin/open","-g","-j","-a","Terminal",str(path)])
+                self.assertIn("--authorize",path.read_text())
+                self.assertNotIn("sudo",path.read_text())
+    def test_graphical_sudo_uses_only_bundled_askpass(self):
+        with mock.patch.object(restore.os,"access",return_value=True):
+            args,env=restore.sudo_worker_args(True)
+        self.assertEqual(args,["/usr/bin/sudo","-k","-A",restore.sys.executable,"-I",str(restore.HERE),"--worker"])
+        self.assertEqual(env["SUDO_ASKPASS"],str(restore.askpass_path()))
+        self.assertEqual(restore.sudo_worker_args(False),(["/usr/bin/sudo","-k",restore.sys.executable,"-I",str(restore.HERE),"--worker"],None))
+    def test_missing_askpass_fails_without_opening_terminal(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            request=Path(tmp)/"restore-request.json"
+            with mock.patch.object(restore.sys,"platform","darwin"),mock.patch.object(restore.os,"geteuid",return_value=501),mock.patch.object(restore.os,"access",return_value=False),mock.patch.object(restore.subprocess,"run") as run:
+                with self.assertRaisesRegex(ValueError,"helper not installed"):
+                    restore.launch_native(request,"a"*32)
+                run.assert_not_called()
+                with self.assertRaisesRegex(ValueError,"helper unavailable"):
+                    restore.sudo_worker_args(True)
 
 class TerminalLauncherTests(unittest.TestCase):
     def test_open_private_launcher(self):

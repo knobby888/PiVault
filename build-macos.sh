@@ -10,7 +10,7 @@ case "$arch" in
  x86_64) triple=x86_64; digest=869e0b30959beccc616ce14907439f4d0b3170c5830a2362dade07f07b0ed3b8 ;;
  *) echo "Unsupported Mac architecture."; exit 1 ;;
 esac
-version=2.0.0-beta.12
+version=2.0.0-beta.13
 pyver=3.12.15
 date=20261021
 archive="cpython-${pyver}+${date}-${triple}-apple-darwin-install_only.tar.gz"
@@ -74,6 +74,14 @@ swiftc -target "$arch-apple-macos11.0" -framework AppKit MakeIcon.swift -o "$tem
 "$temp/make-icon" "$temp/AppIcon.iconset"
 /usr/bin/iconutil -c icns "$temp/AppIcon.iconset" -o "$resources/AppIcon.icns"
 swiftc -O -target "$arch-apple-macos11.0" -framework AppKit -framework WebKit PiVaultMac.swift -o "$bundle/Contents/MacOS/PiVault"
+# Build the standalone sudo askpass helper for Big Sur; it is not privileged.
+swiftc -O -target "$arch-apple-macos11.0" -framework AppKit PiVaultAskPass.swift -o "$resources/Engine/PiVaultAskPass"
+/usr/bin/codesign --force --sign - "$resources/Engine/PiVaultAskPass"
+# A direct invocation with stdout redirected must fail without a password UI.
+if "$resources/Engine/PiVaultAskPass" > "$temp/askpass-probe"; then
+  echo "Askpass unexpectedly accepted a non-pipe output"; exit 1
+fi
+test ! -s "$temp/askpass-probe"
 # Fail the build if any Mach-O binary (including Python and its libraries)
 # targets a macOS release later than Big Sur. Also check the correct architecture.
 "$py" -I - "$bundle" "$arch" <<'PYCOMPAT'

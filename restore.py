@@ -10,7 +10,6 @@ from pathlib import Path
 import plistlib
 import re
 import shlex
-import socket
 import stat
 import struct
 import subprocess
@@ -294,84 +293,46 @@ def launcher_path(directory, job):
         raise ValueError("Invalid restore job identifier.")
     return directory/("restore-"+job+".command")
 
-def launch_terminal(request, job):
+def askpass_path():
+    return HERE.parent/"PiVaultAskPass"
+
+def launch_terminal(request, job, graphical=False):
     if sys.platform!="darwin" or os.geteuid()==0:
         raise ValueError("Run Pi Vault as your normal macOS user.")
+    if graphical and not os.access(askpass_path(),os.X_OK):
+        raise ValueError("Password window helper not installed. Use the complete Mac build or Terminal approval.")
     path=launcher_path(request.parent,job)
     command=shlex.join([sys.executable,str(HERE),"--authorize",str(request),job])
-    # Generated locally, private executable, no downloaded quarantine or
-    # administrator credentials. Terminal supplies its ordinary sudo prompt.
+    # Both modes originate from Terminal, whose disk access worked on Big Sur.
+    # open -g -j requests a background/hidden launch; Terminal preferences may
+    # still make its window visible. No Apple Events or Accessibility needed.
     fd=os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o700)
     with os.fdopen(fd,"w") as script:
         script.write("#!/bin/bash\nexec "+command+"\n")
     try:
-        subprocess.run(["/usr/bin/open","-a","Terminal",str(path)],check=True,
+        args=["/usr/bin/open"]
+        if graphical: args.extend(["-g","-j"])
+        subprocess.run(args+["-a","Terminal",str(path)],check=True,
                        stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=15)
     except Exception:
         path.unlink(missing_ok=True)
         raise
 
 def launch_native(request,job):
-    if sys.platform!="darwin" or os.geteuid()==0 or not JOB.fullmatch(job):
-        raise ValueError("Native authorization requires the normal macOS user.")
-    subprocess.Popen([sys.executable,str(HERE),"--authorize",str(request),job],
-                     stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,
-                     stderr=subprocess.DEVNULL,start_new_session=True)
+    launch_terminal(request,job,graphical=True)
 
-def native_authorize(req,emit):
-    """macOS owns the password prompt; a private socket carries progress only.
-
-    The privileged worker still reads the exact request via stdin, validates
-    the target and performs its own SHA-256 checks. No password is passed
-    through Python, stored, or captured. No root-owned status files.
-    """
-    with tempfile.TemporaryDirectory(prefix="pv-auth-",dir="/tmp") as directory:
-        endpoint=str(Path(directory)/"progress.sock")
-        with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as server:
-            server.bind(endpoint)
-            os.chmod(endpoint,0o600)
-            server.listen(1)
-            server.settimeout(.5)
-            command="printf '%s' "+shlex.quote(json.dumps(req))+" | "+shlex.join(
-                [sys.executable,"-I",str(HERE),"--worker","--progress-socket",endpoint])
-            script='on run argv\n do shell script (item 1 of argv) with administrator privileges\nend run'
-            proc=subprocess.Popen(["/usr/bin/osascript","-e",script,command],
-                                  stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
-            conn=None
-            complete=None
-            failure=None
-            try:
-                # A cancelled/denied prompt starts no privileged writer.
-                while conn is None:
-                    try: conn,_=server.accept()
-                    except socket.timeout:
-                        if proc.poll() is not None: break
-                        if time.time()>req["expiry"]:
-                            raise TimeoutError("Administrator approval expired.")
-                if conn is not None:
-                    with conn,conn.makefile("r",encoding="utf-8") as lines:
-                        for line in lines:
-                            item=json.loads(line)
-                            if item.get("stage")=="Complete":complete=item
-                            elif item.get("stage")=="Failed":failure=item.get("message")
-                            else:emit(item)
-                stdout,stderr=proc.communicate(timeout=30)
-                if proc.returncode!=0 or complete is None:
-                    if conn is None and "-128" in stderr:
-                        return {"stage":"Cancelled","message":"Administrator approval cancelled."}
-                    raise RuntimeError(failure or stderr.strip()[-1000:] or "Native administrator approval failed.")
-                return complete
-            finally:
-                # Never kill a running disk writer as a timeout workaround.
-                # Only a still-pending approval with no connected worker is
-                # safe to terminate here. Once connected wait for it to exit.
-                if proc.poll() is None and conn is None:
-                    proc.terminate()
-                    with contextlib.suppress(Exception):proc.communicate(timeout=5)
-                elif proc.poll() is None:
-                    # Keep the application job lock until the writer exits, even
-                    # if a progress/status communication error occurs.
-                    proc.communicate()
+def sudo_worker_args(graphical):
+    args=["/usr/bin/sudo","-k"]
+    env=None
+    if graphical:
+        helper=askpass_path()
+        if not os.access(helper,os.X_OK):
+            raise ValueError("Password window helper unavailable. Choose Terminal approval.")
+        # sudo invokes this helper as the interactive password reader, with
+        # its own private stdout pipe. Pi Vault's server never sees the password.
+        args.append("-A")
+        env={**os.environ,"SUDO_ASKPASS":str(helper)}
+    return args+[sys.executable,"-I",str(HERE),"--worker"],env
 
 class Restore:
     def __init__(self,manager):
@@ -433,7 +394,7 @@ class Restore:
             atomic(self.request,req)
             atomic(self.status_file,{"job":req["job"],"stage":"Awaiting authorization","done":0,
                 "total":req["bytes"],"speed":0,"authorization":mode,
-                "message":"Preparing native macOS administrator approval." if mode=="native" else "Opening Mac Terminal automatically for administrator approval.",
+                "message":"Opening Pi Vault password window through the background restore launcher." if mode=="native" else "Opening Mac Terminal automatically for administrator approval.",
                 "target":disk["id"],"name":disk["name"],
                 "source_name":meta.get("device_name") or device["name"],
                 "source_file":meta["file"],
@@ -501,19 +462,19 @@ def authorize(request,job):
                 req["expiry"]=time.time()+1200
                 valid_request(req)
                 matching_disk(req["disk"],[Path("/"),Path(req["image"]),Path(req["original_image"]),directory,HERE],req["bytes"])
-            if req.get("authorization")=="native":
-                emit({"stage":"Authorizing","message":"Approve the macOS administrator dialog. No Terminal window is needed."})
-                try:
-                    emit(native_authorize(req,emit))
-                except Exception as exc:
-                    raise RuntimeError(str(exc)+" Native approval failed; rescan the card and choose Terminal approval to retry. Do not remove the card until the job stops.") from exc
-                return
-            print("Enter the Mac administrator password to authorize. You may minimize this window afterwards.")
-            emit({"stage":"Authorizing","message":"Enter your Mac administrator password in the Terminal window that opened automatically."})
-            # sudo reads its password from the terminal, not the piped request.
-            proc=subprocess.Popen(["/usr/bin/sudo","-k",sys.executable,"-I",str(HERE),"--worker"],
-                                  stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True)
-            proc.stdin.write(json.dumps(req));proc.stdin.close()
+            graphical=req.get("authorization")=="native"
+            if graphical:
+                emit({"stage":"Authorizing","message":"Enter your Mac login password in the Pi Vault password window. Terminal runs in the background where supported."})
+            else:
+                print("Enter the Mac administrator password to authorize. You may minimize this window afterwards.")
+                emit({"stage":"Authorizing","message":"Enter your Mac administrator password in the Terminal window that opened automatically."})
+            args,env=sudo_worker_args(graphical)
+            proc=subprocess.Popen(args,env=env,stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True)
+            try:
+                proc.stdin.write(json.dumps(req));proc.stdin.close()
+            except BrokenPipeError:
+                # A cancelled/denied prompt can exit before it reads the request.
+                with contextlib.suppress(BrokenPipeError):proc.stdin.close()
             complete=None; failure=None
             for line in proc.stdout:
                 item=json.loads(line)
@@ -521,7 +482,9 @@ def authorize(request,job):
                 elif item.get("stage")=="Failed": failure=item.get("message")
                 else: emit(item)
             if proc.wait()!=0 or complete is None:
-                raise RuntimeError(failure or "Restore writer failed. Check the Terminal output; card may be incomplete.")
+                message=failure or ("Password approval cancelled or failed; no successful restore was reported." if graphical else "Restore writer failed. Check the Terminal output; card may be incomplete.")
+                if graphical: message+=" Rescan and choose Terminal approval to retry after the job stops."
+                raise RuntimeError(message)
             emit(complete)
         except (Exception,KeyboardInterrupt) as exc:
             if proc and proc.poll() is None:
@@ -536,49 +499,21 @@ def main():
     p=argparse.ArgumentParser()
     p.add_argument("--authorize",nargs=2)
     p.add_argument("--worker",action="store_true")
-    p.add_argument("--progress-socket")
     a=p.parse_args()
     os.umask(0o077)
     if a.worker:
-        connection=None
-        output=None
         try:
             if sys.platform!="darwin" or os.geteuid()!=0: raise ValueError("Not an authorized macOS writer.")
-            if a.progress_socket:
-                # Only the per-job private Unix socket, never a caller-selected
-                # regular output file that root could overwrite.
-                endpoint=Path(a.progress_socket)
-                if (endpoint.name!="progress.sock" or endpoint.parent.parent!=Path("/tmp")
-                        or not re.fullmatch(r"pv-auth-[a-zA-Z0-9_]{8}",endpoint.parent.name)
-                        or not stat.S_ISSOCK(endpoint.lstat().st_mode)):
-                    raise ValueError("Invalid progress socket.")
-                connection=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM)
-                connection.connect(str(endpoint))
-                output=connection.makefile("w",encoding="utf-8")
-            def emit_worker(e):
-                if output is not None:
-                    # If the UI disappears, finish/verify the already authorised
-                    # write rather than interrupting it halfway through.
-                    with contextlib.suppress(OSError):
-                        output.write(json.dumps(e)+"\n");output.flush()
-                else: print(json.dumps(e),flush=True)
             fd=os.open("/var/run/pi-vault-restore.lock",os.O_CREAT|os.O_WRONLY|os.O_NOFOLLOW,0o600)
             with os.fdopen(fd,"w") as lock:
                 fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
                 req=json.load(sys.stdin)
-                worker(req,emit_worker)
+                worker(req,lambda e: print(json.dumps(e),flush=True))
         except (Exception,KeyboardInterrupt) as exc:
             message=str(exc) or "Interrupted"
             print(message,file=sys.stderr)
-            if output is not None:
-                with contextlib.suppress(OSError):
-                    output.write(json.dumps({"stage":"Failed","message":message})+"\n");output.flush()
-            else: print(json.dumps({"stage":"Failed","message":message}),flush=True)
+            print(json.dumps({"stage":"Failed","message":message}),flush=True)
             sys.exit(1)
-        finally:
-            if output:
-                with contextlib.suppress(OSError):output.close()
-            if connection:connection.close()
     elif a.authorize:
         authorize(Path(a.authorize[0]),a.authorize[1])
     else: p.error("Use the Restore tab to generate a request.")

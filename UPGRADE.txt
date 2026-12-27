@@ -22,9 +22,9 @@ drag the desired command file from Finder into the Terminal, and press Return.
 
 RESTORE: Insert a disposable spare SD card using a USB card reader, select
 Restore in the dashboard, choose a backup, scan for cards, select the correct
-card, type the exact erase confirmation and click Start restore. Approve the native macOS password dialog. If it fails, choose Terminal
+card, type the exact erase confirmation and click Start restore. Enter your Mac login password in the Pi Vault password window. If it fails, choose Terminal
 (compatibility fallback) and retry after the job stops. Keep Pi Vault (and
-Terminal if using the fallback) running until the dashboard
+the background Terminal session) running until the dashboard
 reports Complete. The destination card will be erased; never use your original
 Pi card for a test.
 

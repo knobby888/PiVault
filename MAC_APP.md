@@ -1,4 +1,4 @@
-# Pi Vault 2.0 beta 12 — macOS application
+# Pi Vault 2.0 beta 13 — macOS application
 
 **Keep v1.2.1 as your tested recovery option.** The image format and raw-card writer are unchanged; SSH cancellation is improved. The native interface and bundled Python require real Mac
 testing, especially SD-card permissions. Do not erase an original Pi card.
@@ -28,7 +28,7 @@ testing, especially SD-card permissions. Do not erase an original Pi card.
   partials; on service start, abandoned recognised partials are cleaned up and logged.
   Unverified final images without metadata are left untouched and cannot be restored.
 - Restore works as before: select image/card, enter the exact erase phrase, approve
-  the macOS administrator dialog (or select Terminal compatibility fallback), and wait for verification.
+  the Pi Vault password window (or select Terminal compatibility fallback), and wait for verification.
 - Close the main window to keep the macOS menu bar monitor running. **Quit Pi Vault**
   exits the monitor but leaves the backup service active.
 - **Launch Pi Vault at login** is an optional menu toggle, off by default. When enabled,
@@ -115,4 +115,8 @@ settings and scheduling behaviour are unchanged.
 
 New compatible images automatically attempt safe offline compaction by up to 1 GiB (about 5% for smaller images). The original verified full image is retained if preparation or derivative verification fails. No existing images, Pi settings or retention preferences are changed. Mac working space is required even with a NAS destination. The Restore layout also wraps the fit-to-card label correctly.
 
-Native macOS administrator approval is the default in Restore. On macOS versions or configurations that deny raw-disk access from the system dialog, select Terminal (compatibility fallback) and retry after the failed job stops. Native approval must still be validated on the actual Mac.
+Beta 12 introduced a native AppleScript administrator dialog. Big Sur can deny its raw disk access even after approval; Beta 13 replaces that route.
+
+## Beta 13 — Big Sur password approval compatibility
+
+The Pi Vault password window is a separate, short-lived AppKit sudo askpass helper. Both modes launch the same Terminal-based writer. The password goes directly from the secure field to sudo through its own pipe; the dashboard never receives it and it is not saved. Terminal is requested to open hidden/in the background, but macOS and Terminal preferences may still make its window visible. Keep that session running until completion. If the graphical mode fails, select Terminal (compatibility fallback) and retry after the job stops. No system privacy or sudo configuration is changed. The new GUI approval requires a physical Mac test.
