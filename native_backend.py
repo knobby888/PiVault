@@ -1,6 +1,7 @@
 """Native app adapter: reuses the original backup and restore implementation."""
 import fcntl
 import http.server
+import hashlib
 import json
 import os
 import secrets
@@ -10,7 +11,7 @@ import threading
 from pathlib import Path
 import app
 
-VERSION = "2.0.0-beta.15"
+VERSION = "2.0.0-beta.16"
 
 
 class NativeManager(app.Manager):
@@ -37,12 +38,19 @@ class NativeManager(app.Manager):
             raise RuntimeError("Finder could not reveal this backup. Check that the backup drive is connected.") from exc
         return image.name
 
+    @staticmethod
+    def failure_id(kind, identity, result):
+        # Opaque, stable across service restarts. Legacy backup records lack
+        # result_id; hash their saved result instead. New failures have a UUID.
+        payload = json.dumps([kind, identity, result], sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
     def activity(self):
         """Small, local status response for the macOS menu bar (no image scans)."""
         with self.lock:
             active = []
             overdue = 0
-            failed = 0
+            backup_failure_ids = []
             current = app.local_now()
             for d in self.devices:
                 j = self.jobs.get(d["id"], {})
@@ -53,16 +61,24 @@ class NativeManager(app.Manager):
                                    "percent":min(100, max(0, round(100 * done / total))) if total else None})
                 if app.schedule_status(d, current)["overdue"]:
                     overdue += 1
-                if d.get("last_result", {}).get("stage") == "Failed":
-                    failed += 1
+                result = d.get("last_result", {})
+                if result.get("stage") == "Failed":
+                    backup_failure_ids.append(self.failure_id("backup", d["id"], result))
             restore = self.restore.status()
             if restore and restore.get("stage") not in {"Complete", "Failed", "Cancelled", "Expired"}:
                 total, done = restore.get("total", 0), restore.get("done", 0)
                 active.insert(0, {"name":"SD card restore", "stage":restore.get("stage", "Restoring"),
                                   "kind":"restore",
                                   "percent":min(100, max(0, round(100 * done / total))) if total else None})
-            return {"active":active, "overdue":overdue, "failed":failed,
-                    "restore_failed":restore.get("stage") == "Failed" if restore else False,
+            restore_failure_id = None
+            if restore and restore.get("stage") == "Failed":
+                # Status can be recomputed after an interrupted worker; the
+                # restore's persistent job UUID still identifies that failure.
+                restore_failure_id = self.failure_id("restore", restore.get("job"), {})
+            return {"active":active, "overdue":overdue, "failed":len(backup_failure_ids),
+                    "restore_failed":restore_failure_id is not None,
+                    "backup_failure_ids":backup_failure_ids,
+                    "restore_failure_id":restore_failure_id,
                     "stopping":self.stopping}
 
     def scheduler_tick(self, current=None):

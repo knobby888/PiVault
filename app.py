@@ -1058,7 +1058,8 @@ class Manager:
                 if kind == "backup":
                     saved = self.get(identity)
                     repeated_retry = bool(job.get("automatic") and saved.get("schedule_retry_at"))
-                    saved["last_result"] = {"stage":stage,"at":now(),"message":message}
+                    saved["last_result"] = {"stage":stage,"at":now(),"message":message,
+                                            "result_id":uuid.uuid4().hex}
                     self.finish_schedule(saved, stage, local_now())
                     self.save()
                 self.update(identity,stage,message=message)

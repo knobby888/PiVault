@@ -22,6 +22,26 @@ private struct ActivityInfo: Decodable {
     let failed: Int
     let restore_failed: Bool
     let stopping: Bool
+    // Optional for compatibility during an old-service upgrade.
+    let backup_failure_ids: [String]?
+    let restore_failure_id: String?
+
+    var failureIDs: Set<String> {
+        var ids = Set(backup_failure_ids ?? [])
+        if let id = restore_failure_id { ids.insert(id) }
+        return ids
+    }
+
+    func unacknowledgedBackups(_ acknowledged: Set<String>) -> Int {
+        guard let ids = backup_failure_ids, ids.count == failed else { return failed }
+        return ids.filter { !acknowledged.contains($0) }.count
+    }
+
+    func unacknowledgedRestore(_ acknowledged: Set<String>) -> Bool {
+        guard restore_failed else { return false }
+        guard let id = restore_failure_id else { return true }
+        return !acknowledged.contains(id)
+    }
 }
 
 private struct UpdateInfo: Codable {
@@ -45,6 +65,7 @@ final class PiVaultApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNav
     private var backendReady = false
     private var statusItem: NSStatusItem!
     private var activityHeading: NSMenuItem!
+    private var clearWarningItem: NSMenuItem!
     private var activityLines: [NSMenuItem] = []
     private var updateHeading: NSMenuItem!
     private var downloadMenuItem: NSMenuItem!
@@ -56,7 +77,10 @@ final class PiVaultApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNav
     private var showUpdateResult = false
     private var availableUpdate: UpdateInfo?
     private let defaults = UserDefaults.standard
-    private var installedVersion: String { Bundle.main.object(forInfoDictionaryKey: "PiVaultVersion") as? String ?? "2.0.0-beta.15" }
+    private var installedVersion: String { Bundle.main.object(forInfoDictionaryKey: "PiVaultVersion") as? String ?? "2.0.0-beta.16" }
+    private var acknowledgedFailures: Set<String> {
+        Set(defaults.stringArray(forKey: "AcknowledgedFailureIDs") ?? [])
+    }
     private var autoUpdates: Bool { defaults.bool(forKey: "AutoCheckUpdates") }
     private let statusSession: URLSession = {
         let config = URLSessionConfiguration.ephemeral
@@ -290,6 +314,9 @@ final class PiVaultApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNav
             menu.addItem(line)
             activityLines.append(line)
         }
+        clearWarningItem = menu.addItem(withTitle: "Clear warning", action: #selector(clearWarning), keyEquivalent: "")
+        clearWarningItem.target = self
+        clearWarningItem.isHidden = true
         menu.addItem(NSMenuItem.separator())
         let show = menu.addItem(withTitle: "Open Pi Vault", action: #selector(showWindow), keyEquivalent: "")
         show.target = self
@@ -323,10 +350,24 @@ final class PiVaultApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNav
         b.setAccessibilityLabel(tooltip)
     }
 
+    @objc private func clearWarning() {
+        guard let a = latestActivity, !a.stopping, a.active.isEmpty, !a.failureIDs.isEmpty else { return }
+        // Acknowledge only the exact failures shown in the last poll, not
+        // future jobs. UserDefaults survives app exits and Mac reboots.
+        defaults.set(Array(a.failureIDs).sorted(), forKey: "AcknowledgedFailureIDs")
+        refreshActivityMenu()
+        pollActivity()
+    }
+
     private func refreshActivityMenu() {
         guard statusItem != nil else { return }
         var lines: [String] = []
+        clearWarningItem.isHidden = true
+        clearWarningItem.isEnabled = false
         if let a = latestActivity {
+            let acknowledged = acknowledgedFailures
+            let failed = a.unacknowledgedBackups(acknowledged)
+            let restoreFailed = a.unacknowledgedRestore(acknowledged)
             if a.stopping {
                 activityHeading.title = "Stopping backup service…"
                 setMenuIcon("pause.circle", "", "Pi Vault: stopping")
@@ -339,11 +380,15 @@ final class PiVaultApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNav
                 lines = a.active.prefix(4).map { $0.description }
                 if queued > 0 { lines.append("\(queued) queued") }
                 if a.overdue > 0 { lines.append("\(a.overdue) scheduled backup(s) due") }
-            } else if a.failed > 0 || a.restore_failed || a.overdue > 0 {
+            } else if failed > 0 || restoreFailed || a.overdue > 0 {
                 activityHeading.title = a.overdue > 0 ? "Scheduled backup due" : "Check backup history"
                 if a.overdue > 0 { lines.append("\(a.overdue) scheduled backup(s) waiting to run") }
-                if a.failed > 0 { lines.append("\(a.failed) Pi(s) last backup failed") }
-                if a.restore_failed { lines.append("Last SD card restore failed") }
+                if failed > 0 { lines.append("\(failed) Pi(s) last backup failed") }
+                if restoreFailed { lines.append("Last SD card restore failed") }
+                if !a.failureIDs.subtracting(acknowledged).isEmpty {
+                    clearWarningItem.isHidden = false
+                    clearWarningItem.isEnabled = true
+                }
                 setMenuIcon("exclamationmark.triangle", "", "Pi Vault: " + activityHeading.title)
             } else {
                 activityHeading.title = "Idle — backups ready"

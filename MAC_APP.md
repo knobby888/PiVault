@@ -1,4 +1,4 @@
-# Pi Vault 2.0 beta 15 — macOS application
+# Pi Vault 2.0 beta 16 — macOS application
 
 **Keep v1.2.1 as your tested recovery option.** The image format and raw-card writer are unchanged; SSH cancellation is improved. The native interface and bundled Python require real Mac
 testing, especially SD-card permissions. Do not erase an original Pi card.
@@ -128,3 +128,14 @@ Automatic compaction is now optional and defaults to off, including on upgrade. 
 ## Beta 15 — optional per-Pi reboot and shutdown
 
 Run Devices → Connect a Raspberry Pi again and opt in to power controls on each Pi. No new Pi Vault entries are needed. Overview offers confirmed Reboot and Shut down buttons, blocked during any active job. Reboot verifies a changed boot ID; shutdown reports acceptance and requires a manual restart. No arbitrary remote commands or unrestricted sudo were added. Existing schedules, restore approval and optional compaction are unchanged.
+
+
+## Beta 16 — clear old menu bar warnings
+
+Click the Pi Vault menu bar icon and choose **Clear warning** to acknowledge
+the displayed failed backup or restore. The normal idle icon returns unless
+there is an overdue backup or an available update. Acknowledgment survives
+restarts. The original failure and backup history are unchanged, and any new
+failure raises a fresh warning. Active jobs, overdue backups and service
+unavailability cannot be dismissed this way. No Raspberry Pi setup changes
+are required for this update.

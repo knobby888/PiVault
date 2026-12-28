@@ -3,6 +3,8 @@ import http.server
 import gzip
 import hashlib
 import json
+import shutil
+import subprocess
 from pathlib import Path
 import tempfile
 import threading
@@ -209,6 +211,84 @@ class NativeTests(unittest.TestCase):
         self.assertEqual(result["overdue"], 1)
         self.assertEqual(result["active"][0]["kind"], "restore")
         self.assertEqual(result["active"][0]["percent"], 75)
+
+    def test_failure_ids_survive_restart_and_distinguish_new_failures(self):
+        d = self.reveal_device("Pi", "pi.local")
+        other = self.reveal_device("Other Pi", "other.local")
+        failure = {"stage":"Failed", "at":"2026-12-27T10:00:00+00:00", "message":"Connection lost"}
+        d["last_result"] = dict(failure)
+        other["last_result"] = dict(failure)
+        self.manager.save()
+        # Real persisted restore-status and request files from an earlier job.
+        req = self.manager.restore.request
+        status = self.manager.restore.status_file
+        app.atomic_json(req, {"job":"a"*32})
+        app.atomic_json(status, {"job":"a"*32, "stage":"Failed", "message":"Permission denied"})
+        first = self.request("/api/native/activity")[1]
+        self.assertEqual(first["failed"], 2)
+        self.assertTrue(first["restore_failed"])
+        self.assertEqual(len(set(first["backup_failure_ids"])), 2)
+        self.assertTrue(first["restore_failure_id"])
+        self.assertEqual(self.request("/api/native/activity")[1], first)
+        restarted = n.NativeManager(self.manager.state_dir, self.manager.backup_dir, start=False)
+        self.assertEqual(restarted.activity(), first)
+        # New failures with identical message and timestamp still get new IDs.
+        d["last_result"]["result_id"] = "b"*32
+        app.atomic_json(req, {"job":"c"*32})
+        app.atomic_json(status, {"job":"c"*32, "stage":"Failed", "message":"Permission denied"})
+        second = self.manager.activity()
+        self.assertNotEqual(second["backup_failure_ids"][0], first["backup_failure_ids"][0])
+        self.assertEqual(second["backup_failure_ids"][1], first["backup_failure_ids"][1])
+        self.assertNotEqual(second["restore_failure_id"], first["restore_failure_id"])
+        # Successful jobs no longer supply a warning; the original status is
+        # not edited by any activity poll.
+        d["last_result"] = {"stage":"Complete"}
+        app.atomic_json(status, {"job":"c"*32, "stage":"Complete"})
+        final = self.manager.activity()
+        self.assertEqual(final["failed"], 1)
+        self.assertFalse(final["restore_failed"])
+        self.assertIsNone(final["restore_failure_id"])
+        self.assertEqual(other["last_result"], failure)
+
+    @unittest.skipUnless(shutil.which("swiftc"), "Swift compiler required")
+    def test_native_warning_acknowledgement_model(self):
+        # Compile the actual Foundation-only activity model used by the app.
+        # This also runs in the Intel macOS build before packaging.
+        source = Path(__file__).with_name("PiVaultMac.swift").read_text()
+        models = source[source.index("private struct JobInfo:"):source.index("private struct UpdateInfo:")]
+        checks = """
+func verify() throws {
+    let old = ActivityInfo(active: [], overdue: 0, failed: 1, restore_failed: true,
+        stopping: false, backup_failure_ids: ["backup1"], restore_failure_id: "restore1")
+    let acknowledged = old.failureIDs
+    precondition(old.unacknowledgedBackups([]) == 1)
+    precondition(old.unacknowledgedRestore([]))
+    precondition(old.unacknowledgedBackups(acknowledged) == 0)
+    precondition(!old.unacknowledgedRestore(acknowledged))
+    let next = ActivityInfo(active: [], overdue: 1, failed: 1, restore_failed: true,
+        stopping: false, backup_failure_ids: ["backup2"], restore_failure_id: "restore2")
+    precondition(next.unacknowledgedBackups(acknowledged) == 1)
+    precondition(next.unacknowledgedRestore(acknowledged))
+    precondition(next.overdue == 1)
+    let legacy = ActivityInfo(active: [], overdue: 0, failed: 1, restore_failed: true,
+        stopping: false, backup_failure_ids: nil, restore_failure_id: nil)
+    precondition(legacy.unacknowledgedBackups(acknowledged) == 1)
+    precondition(legacy.unacknowledgedRestore(acknowledged))
+    let suite = "PiVaultTests." + UUID().uuidString
+    let prefs = UserDefaults(suiteName: suite)!
+    defer { prefs.removePersistentDomain(forName: suite) }
+    prefs.set(Array(acknowledged).sorted(), forKey: "AcknowledgedFailureIDs")
+    let reloaded = Set(UserDefaults(suiteName: suite)!.stringArray(forKey: "AcknowledgedFailureIDs") ?? [])
+    precondition(reloaded == acknowledged)
+}
+try verify()
+"""
+        path = Path(self.tmp.name) / "WarningCheck.swift"
+        binary = path.with_suffix("")
+        path.write_text("import Foundation\n" + models + checks)
+        subprocess.run(["swiftc", str(path), "-o", str(binary)], check=True,
+                       capture_output=True, timeout=90)
+        subprocess.run([str(binary)], check=True, capture_output=True, timeout=15)
 
     def test_upgrade_stops_same_path_old_service_gracefully(self):
         old = {"version":"2.0.0-beta.3", "install":str(service.BASE)}
