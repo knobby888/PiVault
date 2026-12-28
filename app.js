@@ -2,7 +2,7 @@
 const $ = id => document.getElementById(id);
 const state = {devices:[], storage:{}, token:""};
 let compactionSaving=false;
-const active = new Set(["Queued","Connecting","Imaging","Verifying","Finishing","Checking","Copying to NAS","Verifying NAS","Compacting","Verifying compact backup"]);
+const active = new Set(["Queued","Connecting","Imaging","Verifying","Finishing","Checking","Copying to NAS","Verifying NAS","Compacting","Verifying compact backup","Power command","Waiting for reboot"]);
 let view = "overview";
 let alertTimer;
 let dialogOpener;
@@ -55,6 +55,15 @@ function date(s){if(!s)return "Never";const d=new Date(s);return isNaN(d)?"Unkno
 function notice(message,good=false){clearTimeout(alertTimer);$("alert").textContent=message;$("alert").className=good?"success":"";$("alert").hidden=false;alertTimer=setTimeout(()=>{$("alert").hidden=true;},7000);}
 async function api(path,body){const r=await fetch(path,{method:"POST",headers:{"Content-Type":"application/json","X-Pi-Vault-Token":state.token},body:JSON.stringify(body)});const data=await r.json();if(!r.ok)throw new Error(data.error||"Request failed");return data;}
 async function action(d,kind){try{await api("/api/action",{id:d.id,action:kind});await refresh();}catch(e){notice(e.message);}}
+async function powerAction(d,kind){
+ const reboot=kind==="reboot";
+ const label=reboot?"Reboot":"Shut down";
+ if(!confirm(label+" "+d.name+" ("+d.host+")? "+(reboot?"Services will be temporarily unavailable.":"Services will stop. You will need to restore power manually to restart the Pi.")))return;
+ try{
+   await api("/api/power",{id:d.id,action:kind,confirm:kind.toUpperCase()+" "+d.id});
+   await refresh();
+ }catch(e){notice(e.message);await refresh();}
+}
 async function revealBackup(d){
  try{
    const result=await api("/api/native/reveal",{id:d.id});
@@ -121,13 +130,15 @@ function detail(parent,title,value){const wrap=element("div");wrap.append(elemen
 function renderDevice(d){
  const j=d.job,busy=active.has(j?.stage),latest=d.backups[0],card=element("article","device");
  const cancelling=busy&&(j.cancel_requested||cancelPending.has(d.id)),finishing=j?.stage==="Finishing";
+ const powerJob=["reboot","shutdown"].includes(j?.kind);
+ const powerBlocked=restoreActive()||state.devices.some(pi=>active.has(pi.job?.stage));
  card.dataset.deviceId=d.id;
- card.dataset.controlsKey=JSON.stringify([busy,!!cancelling,finishing,restoreActive(),!!latest,busy?null:[d.name,d.host,d.user,d.port,d.keep,d.time,d.frequency,d.weekday,d.month_day,d.enabled,d.include_in_backup_all,d.destination,d.nas_url,d.nas_keep]]);
+ card.dataset.controlsKey=JSON.stringify([busy,!!cancelling,finishing,restoreActive(),!!latest,powerJob,powerBlocked,busy?null:[d.name,d.host,d.user,d.port,d.keep,d.time,d.frequency,d.weekday,d.month_day,d.enabled,d.include_in_backup_all,d.destination,d.nas_url,d.nas_keep]]);
  const top=element("div","device-top");
  const pi=element("div","pi-icon","▣");pi.setAttribute("aria-hidden","true");
  const title=element("div","device-title");title.append(element("h3","",d.name),element("small","",d.user+"@"+d.host+":"+d.port));
- let status=cancelling?"Cancelling…":busy?j.stage:j?.stage==="Cancelled"?"Cancelled":j?.stage==="Failed"?"Failed":d.last_result?.stage==="Failed"?"Last backup failed":d.last_result?.stage==="Cancelled"?"Last backup cancelled":latest?"Backed up":d.info?"Connected":"Not tested";
- let style=busy?"running":status.includes("ailed")?"failed":latest||d.info?"good":"";
+ let status=cancelling?"Cancelling…":busy?j.stage:j?.stage==="Cancelled"?"Cancelled":j?.stage==="Failed"?"Failed":powerJob&&j.stage==="Complete"?(j.kind==="reboot"?"Rebooted":"Shutdown accepted"):d.last_result?.stage==="Failed"?"Last backup failed":d.last_result?.stage==="Cancelled"?"Last backup cancelled":latest?"Backed up":d.info?"Connected":"Not tested";
+ let style=busy?"running":status.includes("ailed")?"failed":status==="Shutdown accepted"?"":latest||d.info?"good":"";
  top.append(pi,title,element("span","status "+style,status));card.append(top);
  const details=element("div","details");detail(details,"Last verified image",latest?date(backupDate(latest)):"Never");
  detail(details,"Schedule",scheduleLabel(d));
@@ -151,8 +162,9 @@ function renderDevice(d){
  }else job.append(element("p","",j?.message||d.last_result?.message||"Run Test connection to confirm SSH access."));
  card.append(job);
  const controls=element("div","actions");controls.append(button("Back up now","primary",()=>action(d,"backup"),busy||restoreActive()),button("Test connection","secondary",()=>action(d,"test"),busy||restoreActive()),button("Show Backup in Finder","secondary",()=>revealBackup(d),!latest));
- if(busy)controls.append(button(cancelling?"Cancelling…":finishing?"Finishing…":"Cancel","danger",()=>cancelBackup(d),cancelling||finishing));
- else {controls.append(element("div","spacer"),button("Edit","secondary",()=>openForm(d)),button("Remove","secondary",()=>{if(confirm("Remove "+d.name+" from Pi Vault? Its images will remain in their existing Mac or NAS locations."))action(d,"remove");}));}
+ controls.append(button("Reboot","secondary",()=>powerAction(d,"reboot"),powerBlocked),button("Shut down","danger",()=>powerAction(d,"shutdown"),powerBlocked));
+ if(busy&&!powerJob)controls.append(button(cancelling?"Cancelling…":finishing?"Finishing…":"Cancel","danger",()=>cancelBackup(d),cancelling||finishing));
+ else if(!busy) {controls.append(element("div","spacer"),button("Edit","secondary",()=>openForm(d)),button("Remove","secondary",()=>{if(confirm("Remove "+d.name+" from Pi Vault? Its images will remain in their existing Mac or NAS locations."))action(d,"remove");}));}
  card.append(controls);return card;
 }
 function render(){

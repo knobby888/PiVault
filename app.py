@@ -47,7 +47,7 @@ STAMP_RE = re.compile(
 HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.-]{0,252}$")
 USER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]{0,62}$")
 TIME_RE = re.compile(r"^(?:[01]\d|2[0-3]):[0-5]\d$")
-ACTIVE = {"Queued", "Connecting", "Imaging", "Verifying", "Checking", "Finishing", "Copying to NAS", "Verifying NAS", "Compacting", "Verifying compact backup"}
+ACTIVE = {"Queued", "Connecting", "Imaging", "Verifying", "Checking", "Finishing", "Copying to NAS", "Verifying NAS", "Compacting", "Verifying compact backup", "Power command", "Waiting for reboot"}
 SCHEDULE_FREQUENCIES = {"daily", "weekly", "monthly"}
 RETRY_SECONDS = 15 * 60
 
@@ -154,7 +154,7 @@ def atomic_json(path, data):
         tmp.unlink(missing_ok=True)
 
 def ssh_cmd(device, action):
-    if action not in {"info", "image"}:
+    if action not in {"info", "image", "power-status", "reboot", "shutdown"}:
         raise ValueError("Invalid SSH operation")
     return ["/usr/bin/ssh", "-T", "-F", "/dev/null", "-i", str(KEY),
             "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes",
@@ -211,6 +211,26 @@ def remote_info(device, stop=None):
         stop_process(proc)
         proc.stdout.close()
         proc.stderr.close()
+
+
+def power_exchange(device, action, timeout=20):
+    """Fixed restricted SSH actions only; never retry a destructive command."""
+    if action not in {"power-status","reboot","shutdown"}:
+        raise ValueError("Invalid power command")
+    try:
+        proc=subprocess.run(ssh_cmd(device,action),stdin=subprocess.DEVNULL,
+                            stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError("Pi did not respond") from exc
+    if proc.returncode:
+        raise RuntimeError(error_text(proc.stderr) or "Pi did not acknowledge the request")
+    return proc.stdout.decode("ascii","strict").strip()
+
+def power_boot_id(device):
+    value=power_exchange(device,"power-status")
+    if not re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}",value):
+        raise RuntimeError("Unexpected power-status response")
+    return value
 
 
 def free_space(folder):
@@ -710,6 +730,17 @@ class Manager:
                 self.enqueue(identity, "backup")
             return len(eligible)
 
+    def power_action(self, raw):
+        if set(raw)!={"id","action","confirm"} or raw["action"] not in ("reboot","shutdown"):
+            raise ValueError("Invalid power request")
+        with self.lock:
+            d=self.get(raw["id"])
+            if raw["confirm"]!=raw["action"].upper()+" "+d["id"]:
+                raise ValueError("Confirm the selected Pi and action")
+            if self.restore.busy() or any(self.is_active(item["id"]) for item in self.devices):
+                raise ValueError("Wait until all backup, restore and other jobs finish before using power controls")
+            self.enqueue(d["id"],raw["action"])
+
     def action(self, identity, kind):
         with self.lock:
             d = self.get(identity)
@@ -717,6 +748,8 @@ class Manager:
                 if not self.is_active(identity):
                     raise ValueError("This job has already finished.")
                 job = self.jobs[identity]
+                if job["kind"] in {"reboot","shutdown"}:
+                    raise ValueError("A power request cannot be cancelled or retried automatically.")
                 if job["stage"] == "Finishing":
                     raise ValueError("The verified image is being saved. Let this final step finish.")
                 job["stop"].set()
@@ -912,6 +945,9 @@ class Manager:
         try:
             if stop.is_set():
                 raise Cancelled("Job cancelled")
+            if kind in {"reboot","shutdown"}:
+                self.run_power_job(device,kind,update)
+                return
             if kind == "replicate":
                 if sys.platform == "darwin":
                     caf = subprocess.Popen(["/usr/bin/caffeinate","-i","-m","-w",str(os.getpid())],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
@@ -1043,6 +1079,40 @@ class Manager:
                 with contextlib.suppress(subprocess.TimeoutExpired):
                     caf.wait(timeout=5)
 
+    def run_power_job(self, device, kind, update):
+        update("Power command")
+        try:
+            before=power_boot_id(device)
+        except (OSError,ValueError,RuntimeError) as exc:
+            raise RuntimeError("Power controls unavailable. Run Devices → Connect a Raspberry Pi again and enable power controls, or check SSH: "+str(exc)) from exc
+        # The Pi's root helper shares the imaging lock and refuses competing jobs.
+        # An interrupted SSH connection is ambiguous: never resend a power command.
+        try:
+            ack=power_exchange(device,kind)
+        except (OSError,ValueError,RuntimeError) as exc:
+            raise RuntimeError("Power request not confirmed; check the Pi before retrying. "+str(exc)) from exc
+        if ack!="PIVAULT_POWER_ACCEPTED":
+            raise RuntimeError("Power request not confirmed; check the Pi before retrying.")
+        if kind=="shutdown":
+            message="Shutdown accepted. The Pi may now be offline; restore power manually to restart it."
+        else:
+            self.update(device["id"],"Waiting for reboot",message="Reboot accepted; checking for a new boot ID.")
+            deadline=time.monotonic()+180
+            message=None
+            while time.monotonic()<deadline:
+                time.sleep(5)
+                try:
+                    if power_boot_id(device)!=before:
+                        message="Reboot verified: Pi is back online."
+                        break
+                except (OSError,ValueError,RuntimeError):
+                    pass
+            if message is None:
+                raise RuntimeError("Reboot accepted, but the Pi did not return within the check window. Check its power and network; no command was repeated.")
+        with self.lock:
+            self.update(device["id"],"Complete",message=message)
+            self.log(device,"Complete",message)
+
     def replicate_job(self, device, stop, update):
         """Copy an already verified local image, without contacting the Raspberry Pi."""
         identity = device["id"]
@@ -1156,7 +1226,7 @@ class Manager:
     def scheduler_tick(self, current=None):
         current = (current or local_now()).replace(tzinfo=None)
         with self.lock:
-            if self.restore.busy():
+            if self.restore.busy() or any(self.is_active(d["id"]) and self.jobs[d["id"]]["kind"] in {"reboot","shutdown"} for d in self.devices):
                 return
             for d in self.devices:
                 if self.is_active(d["id"]):
@@ -1246,6 +1316,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self.server.manager.request_nas_connection(raw.get("url"))
             elif self.path == "/api/backup-all":
                 self.respond(200, {"ok": True, "queued": self.server.manager.backup_all()}); return
+            elif self.path == "/api/power":
+                self.server.manager.power_action(raw)
             elif self.path == "/api/action":
                 self.server.manager.action(raw.get("id"),raw.get("action"))
             elif self.path == "/api/restore/disks":

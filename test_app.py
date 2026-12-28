@@ -42,6 +42,96 @@ class Tests(unittest.TestCase):
         identity=self.m.q.get_nowait()
         self.m.run_job(identity)
         return self.m.jobs[identity]["stage"]
+    def power_request(self,kind):
+        return {"id":self.i,"action":kind,"confirm":kind.upper()+" "+self.i}
+
+    def test_power_confirmation_and_global_job_lockout(self):
+        for raw in ({**self.power_request("reboot"),"confirm":"no"},self.power_request("shell"),{**self.power_request("shutdown"),"extra":1}):
+            with self.assertRaises(ValueError):self.m.power_action(raw)
+        with mock.patch.object(self.m.restore,"busy",return_value=True):
+            with self.assertRaises(ValueError):self.m.power_action(self.power_request("shutdown"))
+        other=self.m.upsert({"name":"Other","host":"192.168.0.51","user":"pi","port":22,"keep":2,"enabled":False})
+        self.m.enqueue(other["id"],"backup")
+        with self.assertRaises(ValueError):self.m.power_action(self.power_request("reboot"))
+        self.assertNotIn(self.i,self.m.jobs)
+
+    def test_shutdown_only_one_request_and_no_schedule_changes(self):
+        self.m.power_action(self.power_request("shutdown"))
+        with self.assertRaises(ValueError):self.m.action(self.i,"cancel")
+        with self.assertRaises(ValueError):self.m.power_action(self.power_request("shutdown"))
+        before=dict(self.m.get(self.i))
+        with mock.patch.object(app,"power_boot_id",return_value="boot") as boot,mock.patch.object(app,"power_exchange",return_value="PIVAULT_POWER_ACCEPTED") as exchange:
+            self.m.run_job(self.m.q.get_nowait())
+        boot.assert_called_once()
+        exchange.assert_called_once_with(mock.ANY,"shutdown")
+        self.assertEqual(self.m.jobs[self.i]["stage"],"Complete")
+        self.assertIn("Shutdown accepted",self.m.jobs[self.i]["message"])
+        self.assertEqual(before,self.m.get(self.i))
+
+    def test_reboot_checks_new_boot_id_and_does_not_repeat_command(self):
+        self.m.power_action(self.power_request("reboot"))
+        with mock.patch.object(app,"power_boot_id",side_effect=["old",RuntimeError("offline"),"old","new"]),mock.patch.object(app,"power_exchange",return_value="PIVAULT_POWER_ACCEPTED") as exchange,mock.patch.object(app.time,"sleep"):
+            self.m.run_job(self.m.q.get_nowait())
+        exchange.assert_called_once_with(mock.ANY,"reboot")
+        self.assertEqual(self.m.jobs[self.i]["stage"],"Complete")
+        self.assertIn("Reboot verified",self.m.jobs[self.i]["message"])
+
+    def test_legacy_helper_does_not_send_power_command(self):
+        self.m.power_action(self.power_request("shutdown"))
+        with mock.patch.object(app,"power_boot_id",side_effect=RuntimeError("unsupported")),mock.patch.object(app,"power_exchange") as exchange:
+            self.m.run_job(self.m.q.get_nowait())
+        exchange.assert_not_called()
+        self.assertEqual(self.m.jobs[self.i]["stage"],"Failed")
+        self.assertIn("Connect a Raspberry Pi",self.m.jobs[self.i]["message"])
+
+    def test_unconfirmed_power_request_is_not_repeated(self):
+        self.m.power_action(self.power_request("reboot"))
+        with mock.patch.object(app,"power_boot_id",return_value="old"),mock.patch.object(app,"power_exchange",side_effect=RuntimeError("connection closed")) as exchange:
+            self.m.run_job(self.m.q.get_nowait())
+        exchange.assert_called_once_with(mock.ANY,"reboot")
+        self.assertEqual(self.m.jobs[self.i]["stage"],"Failed")
+        self.assertIn("not confirmed",self.m.jobs[self.i]["message"])
+
+    def test_pi_helper_power_opt_in_lock_and_pending_guard(self):
+        # Extract the installed helper and redirect ALL power-related paths
+        # and commands to a temporary sandbox. Never invoke real systemctl.
+        import os,subprocess
+        with tempfile.TemporaryDirectory() as work:
+            root=pathlib.Path(work)
+            helper=(pathlib.Path(__file__).parent/"pi-setup.sh").read_text().split("<<'HELPER'\n",1)[1].split("\nHELPER\n",1)[0]
+            helper=helper.replace("PATH=/usr/sbin:/usr/bin:/sbin:/bin",f'PATH="{root}:/usr/bin:/bin"')
+            for original,new in {"/etc/pi-vault-power":str(root/"enabled"),"/proc/sys/kernel/random/boot_id":str(root/"boot-id"),"/run/lock/pi-vault-backup.lock":str(root/"lock"),"/run/pi-vault-power-pending":str(root/"pending")}.items():
+                helper=helper.replace(original,new)
+            (root/"enabled").mkdir()
+            (root/"boot-id").write_text("test-boot\n")
+            (root/"helper").write_text(helper)
+            (root/"flock").write_text('#!/bin/bash\n[ "$PIVAULT_TEST_LOCK" != busy ]\n')
+            (root/"systemctl").write_text('#!/bin/bash\nprintf "%s\\n" "$@" >> "$PIVAULT_TEST_LOG"\n')
+            for name in ("flock","systemctl"):
+                (root/name).chmod(0o700)
+            env={**os.environ,"SUDO_USER":"pi","PIVAULT_TEST_LOG":str(root/"log"),"PIVAULT_TEST_LOCK":"free"}
+            def call(action,**extra):
+                return subprocess.run(["/bin/bash",str(root/"helper"),action],env={**env,**extra},capture_output=True,text=True)
+            self.assertNotEqual(call("shutdown").returncode,0)
+            self.assertFalse((root/"log").exists())
+            (root/"enabled"/"pi").touch()
+            self.assertEqual(call("power-status").stdout.strip(),"test-boot")
+            self.assertNotEqual(call("reboot",PIVAULT_TEST_LOCK="busy").returncode,0)
+            self.assertFalse((root/"log").exists())
+            self.assertEqual(call("shutdown").stdout.strip(),"PIVAULT_POWER_ACCEPTED")
+            self.assertEqual((root/"log").read_text().splitlines(),["--no-block","poweroff"])
+            self.assertNotEqual(call("reboot").returncode,0)
+            self.assertEqual((root/"log").read_text().splitlines(),["--no-block","poweroff"])
+
+    def test_ssh_fixed_allowlist(self):
+        self.p.stop()
+        try:
+            for kind in ("info","image","power-status","reboot","shutdown"):
+                self.assertEqual(app.ssh_cmd(self.d,kind)[-1],kind)
+            with self.assertRaises(ValueError):app.ssh_cmd(self.d,"reboot; whoami")
+        finally:
+            self.p.start()
+
     def test_default_backup_skips_compaction_but_verifies_original(self):
         self.assertFalse(self.m.snapshot()["backup_preferences"]["automatic_compaction"])
         with mock.patch.object(self.m,"compact_backup") as compact, mock.patch.object(app,"verify_image",wraps=app.verify_image) as verify:
@@ -561,6 +651,11 @@ class Tests(unittest.TestCase):
             conn.request("POST","/api/action",body=body,headers={"Content-Type":"application/json","Origin":f"http://127.0.0.1:{port}","X-Pi-Vault-Token":"test-token"})
             r=conn.getresponse();self.assertEqual(r.status,200);r.read()
             headers={"Content-Type":"application/json","Origin":f"http://127.0.0.1:{port}","X-Pi-Vault-Token":"test-token"}
+            conn.request("POST","/api/power",body=json.dumps(self.power_request("shutdown")),headers={**headers,"X-Pi-Vault-Token":"bad-token"})
+            r=conn.getresponse();self.assertEqual(r.status,403);r.read()
+            conn.request("POST","/api/power",body=json.dumps(self.power_request("shutdown")),headers=headers)
+            r=conn.getresponse();self.assertEqual(r.status,400);r.read()
+            self.assertEqual(self.m.jobs[self.i]["kind"],"test")
             conn.request("POST","/api/backup-preferences",body='{"automatic_compaction":true}',headers={**headers,"X-Pi-Vault-Token":"bad-token"})
             r=conn.getresponse();self.assertEqual(r.status,403);r.read()
             self.assertFalse(self.m.preferences["automatic_compaction"])

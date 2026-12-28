@@ -1,4 +1,4 @@
-# Pi Vault 2.0 beta 14 — macOS application
+# Pi Vault 2.0 beta 15 — macOS application
 
 **Keep v1.2.1 as your tested recovery option.** The image format and raw-card writer are unchanged; SSH cancellation is improved. The native interface and bundled Python require real Mac
 testing, especially SD-card permissions. Do not erase an original Pi card.
@@ -124,3 +124,7 @@ The Pi Vault password window is a separate, short-lived AppKit sudo askpass help
 ## Beta 14 — faster daily backups
 
 Automatic compaction is now optional and defaults to off, including on upgrade. The global toggle is in Setup & recovery → Backup settings. It is saved locally and applies to newly started backup jobs. With it off, backups are still compressed and SHA-256 verified; only the additional offline resize is skipped. Existing full and compact images, NAS replication, retention and scheduled backups are unchanged. Restore can still prepare a fitted copy when the destination card is smaller. The proven Beta 13 graphical approval and Terminal fallback are unchanged.
+
+## Beta 15 — optional per-Pi reboot and shutdown
+
+Run Devices → Connect a Raspberry Pi again and opt in to power controls on each Pi. No new Pi Vault entries are needed. Overview offers confirmed Reboot and Shut down buttons, blocked during any active job. Reboot verifies a changed boot ID; shutdown reports acceptance and requires a manual restart. No arbitrary remote commands or unrestricted sudo were added. Existing schedules, restore approval and optional compaction are unchanged.
