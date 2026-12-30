@@ -11,7 +11,7 @@ import threading
 from pathlib import Path
 import app
 
-VERSION = "2.0.0-beta.16"
+VERSION = "2.0.0-beta.17"
 
 
 class NativeManager(app.Manager):
@@ -113,7 +113,7 @@ class NativeHandler(app.Handler):
                     not secrets.compare_digest(self.headers.get("X-Pi-Vault-Token", ""), self.server.token)):
                     self.respond(403, {"error": "Request blocked"})
                     return
-                if m.restore.busy() or any(m.is_active(d["id"]) for d in m.devices):
+                if m.jarvis.busy or m.restore.busy() or any(m.is_active(d["id"]) for d in m.devices):
                     self.respond(409, {"error": "Finish all backup and restore jobs first."})
                     return
                 m.stopping = True

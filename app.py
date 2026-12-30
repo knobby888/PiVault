@@ -27,6 +27,7 @@ import unicodedata
 import webbrowser
 from restore import Restore
 import nas_storage
+from jarvis_backup import Collector
 
 BASE = Path(__file__).resolve().parent
 STATE_DIR = Path(os.environ.get("PIVAULT_STATE_DIR", "~/Library/Application Support/Pi Vault")).expanduser().resolve()
@@ -431,6 +432,7 @@ class Manager:
         self.nas_reconnect = {}
         self.q = queue.Queue()
         self.restore = Restore(self)
+        self.jarvis = Collector(self)
         self.migrate_schedules()
         if start:
             # Both production entry points hold the exclusive instance lock.
@@ -1260,6 +1262,8 @@ class Manager:
         while True:
             try:
                 self.scheduler_tick()
+                with self.lock:
+                    if not getattr(self,"stopping",False): self.jarvis.tick()
             except Exception as e:
                 print("Scheduler:", e, file=sys.stderr,flush=True)
             time.sleep(20)
@@ -1289,6 +1293,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         if not self.trusted():
             self.respond(403,{"error":"Invalid host"}); return
+        if self.path == "/api/jarvis":
+            self.respond(200,self.server.manager.jarvis.status()); return
         if self.path == "/api/state":
             self.respond(200,{"token":self.server.token,**self.server.manager.snapshot()}); return
         files = {"/":("index.html","text/html; charset=utf-8"),"/styles.css":("styles.css","text/css; charset=utf-8"),"/app.js":("app.js","text/javascript; charset=utf-8")}
@@ -1309,7 +1315,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
             raw = json.loads(self.rfile.read(n))
             if not isinstance(raw,dict):
                 raise ValueError("Invalid request")
-            if self.path == "/api/device":
+            if self.path == "/api/jarvis/config":
+                with self.server.manager.lock: self.server.manager.jarvis.configure(raw)
+            elif self.path == "/api/jarvis/run":
+                with self.server.manager.lock: self.server.manager.jarvis.start()
+            elif self.path == "/api/device":
                 self.server.manager.upsert(raw)
             elif self.path == "/api/backup-preferences":
                 self.respond(200,{"backup_preferences":self.server.manager.set_backup_preferences(raw)}); return

@@ -218,7 +218,7 @@ function render(){
 }
 let refreshing=false;
 async function refresh(){if(refreshing)return;refreshing=true;try{const r=await fetch("/api/state",{cache:"no-store"});if(!r.ok)throw new Error("Dashboard offline");Object.assign(state,await r.json());$("connection").textContent="Local server online";document.querySelector(".dot").classList.remove("offline");render();}catch(e){$("connection").textContent="Server unavailable";document.querySelector(".dot").classList.add("offline");}finally{refreshing=false;}}
-function navigate(next){view=next;for(const id of ["overview","history","restore","setup"])$(id).hidden=id!==next;document.querySelectorAll(".nav").forEach(b=>b.classList.toggle("active",b.dataset.view===next));const content={overview:["Overview","Manage your Raspberry Pi backups, all from your Mac."],history:["Backup history","Browse your successfully verified disk images."],restore:["Restore a Raspberry Pi","Write a verified backup to a spare SD card."],setup:["Setup & recovery","Connect your devices and prepare for a safe restore."]};$("page-title").textContent=content[next][0];$("page-desc").textContent=content[next][1];if(next==="restore")renderRestore();}
+function navigate(next){view=next;for(const id of ["overview","history","restore","setup","jarvis"])$(id).hidden=id!==next;document.querySelectorAll(".nav").forEach(b=>b.classList.toggle("active",b.dataset.view===next));const content={jarvis:["JARVIS recovery","Collect existing application and system recovery archives."],overview:["Overview","Manage your Raspberry Pi backups, all from your Mac."],history:["Backup history","Browse your successfully verified disk images."],restore:["Restore a Raspberry Pi","Write a verified backup to a spare SD card."],setup:["Setup & recovery","Connect your devices and prepare for a safe restore."]};$("page-title").textContent=content[next][0];$("page-desc").textContent=content[next][1];if(next==="restore")renderRestore();if(next==="jarvis")loadJarvis(true);}
 document.querySelectorAll(".nav").forEach(b=>b.addEventListener("click",()=>navigate(b.dataset.view)));
 $("automatic-compaction").addEventListener("change",async e=>{
  const input=e.currentTarget,enabled=input.checked;
@@ -399,3 +399,8 @@ $("restore-prepare").addEventListener("click",async()=>{
 });
 $("restore-cancel").addEventListener("click",async()=>{try{await api("/api/restore/cancel",{});await refresh();}catch(e){notice(e.message);}});
 refresh();setInterval(refresh,2000);
+
+async function loadJarvis(fill=false){try{const r=await fetch('/api/jarvis',{cache:'no-store'});if(!r.ok)throw Error('Recovery unavailable');const j=await r.json();const f=$('jarvis-form');if(fill){for(const k of ['host','user','keep','nas'])f.elements[k].value=j[k];f.elements.enabled.checked=j.enabled;} $('jarvis-status').textContent=j.status;$('jarvis-folder').textContent=j.folder;$('jarvis-run').disabled=j.busy;}catch(e){notice(e.message);}}
+$('jarvis-form').addEventListener('submit',async e=>{e.preventDefault();const f=e.currentTarget;try{await api('/api/jarvis/config',{...Object.fromEntries(new FormData(f)),enabled:f.elements.enabled.checked});await loadJarvis(true);}catch(e){notice(e.message);}});
+$('jarvis-run').addEventListener('click',async()=>{try{await api('/api/jarvis/run',{});await loadJarvis();}catch(e){notice(e.message);}});
+setInterval(()=>{if(view==='jarvis')loadJarvis();},3000);

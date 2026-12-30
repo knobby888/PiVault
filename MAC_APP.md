@@ -1,4 +1,4 @@
-# Pi Vault 2.0 beta 16 — macOS application
+# Pi Vault 2.0 beta 17 — macOS application
 
 **Keep v1.2.1 as your tested recovery option.** The image format and raw-card writer are unchanged; SSH cancellation is improved. The native interface and bundled Python require real Mac
 testing, especially SD-card permissions. Do not erase an original Pi card.
@@ -139,3 +139,16 @@ restarts. The original failure and backup history are unchanged, and any new
 failure raises a fresh warning. Active jobs, overdue backups and service
 unavailability cannot be dismissed this way. No Raspberry Pi setup changes
 are required for this update.
+
+## Beta 17 — JARVIS recovery collection
+
+On the Mac, from this source directory, create a dedicated key (do not overwrite an existing key):
+
+```sh
+ssh-keygen -t ed25519 -N '' -f ~/.ssh/pi-vault-jarvis_ed25519
+scp jarvis-reader.py knobby@192.168.0.49:jarvis-reader.py
+ssh knobby@192.168.0.49 'chmod 700 ~/jarvis-reader.py; mkdir -p ~/.ssh; chmod 700 ~/.ssh'
+{ printf 'restrict,command="/usr/bin/python3 /home/knobby/jarvis-reader.py" '; cat ~/.ssh/pi-vault-jarvis_ed25519.pub; } | ssh knobby@192.168.0.49 'umask 077; cat >> ~/.ssh/authorized_keys'
+```
+
+Confirm the SSH host fingerprint through your usual trusted connection before accepting it. Test with `ssh -i ~/.ssh/pi-vault-jarvis_ed25519 -o IdentitiesOnly=yes knobby@192.168.0.49 list`. The key permits only listing and reading named recovery archives, not shell access or sudo. Open JARVIS recovery in Pi Vault, save settings, and collect now. Enable daily collection if desired. Optional SMB URL adds a second copy to the mounted share; connect the share first. Retention is separate for application, system and safety archives. No remote archives are deleted. Only password-free archives are supported; checksum verification is not a restore test. System snapshots still need to be created manually on JARVIS. Keep the archives private. Existing startup menu options are unchanged.
