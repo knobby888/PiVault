@@ -1,7 +1,7 @@
 name: Build Pi Vault Mac beta
 on:
   push:
-    branches: [mac-app-beta]
+    branches: [mac-app-beta, beta17-jarvis]
   workflow_dispatch:
 permissions:
   contents: read
