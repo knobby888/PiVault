@@ -77,7 +77,7 @@ final class PiVaultApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNav
     private var showUpdateResult = false
     private var availableUpdate: UpdateInfo?
     private let defaults = UserDefaults.standard
-    private var installedVersion: String { Bundle.main.object(forInfoDictionaryKey: "PiVaultVersion") as? String ?? "2.0.0-beta.16" }
+    private var installedVersion: String { Bundle.main.object(forInfoDictionaryKey: "PiVaultVersion") as? String ?? "2.0.0-beta.17" }
     private var acknowledgedFailures: Set<String> {
         Set(defaults.stringArray(forKey: "AcknowledgedFailureIDs") ?? [])
     }
@@ -168,6 +168,8 @@ final class PiVaultApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNav
         devices.submenu = dm
         let connect = dm.addItem(withTitle: "Connect a Raspberry Pi…", action: #selector(connectPi), keyEquivalent: "")
         connect.target = self
+        let kodi = dm.addItem(withTitle: "Connect LibreELEC…", action: #selector(connectLibreELEC), keyEquivalent: "")
+        kodi.target = self
 
         let windowItem = NSMenuItem()
         bar.addItem(windowItem)
@@ -519,6 +521,10 @@ final class PiVaultApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNav
     @objc private func connectPi() {
         guard backendReady, !busy else { return }
         run("connect") { ok, text in if !ok { self.alert("Unable to open Pi setup", text) } }
+    }
+    @objc private func connectLibreELEC() {
+        guard backendReady, !busy else { return }
+        run("connect-libreelec") { ok, text in if !ok { self.alert("Unable to open LibreELEC setup", text) } }
     }
     @objc private func stopAndQuit() {
         guard !busy else { return }

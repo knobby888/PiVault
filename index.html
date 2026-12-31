@@ -20,8 +20,8 @@
 </aside>
 <main>
   <header class="page-header">
-    <div><p class="eyebrow" id="eyebrow">YOUR BACKUP WORKSPACE</p><h1 id="page-title">Overview</h1><p id="page-desc">Manage your Raspberry Pi backups, all from your Mac.</p></div>
-    <button class="primary" id="add-top">+ Add Raspberry Pi</button>
+    <div><p class="eyebrow" id="eyebrow">YOUR BACKUP WORKSPACE</p><h1 id="page-title">Overview</h1><p id="page-desc">Manage Raspberry Pi and LibreELEC backups, all from your Mac.</p></div>
+    <button class="primary" id="add-top">+ Add device</button>
   </header>
   <div id="alert" role="status" hidden></div>
   <section id="overview">
@@ -32,25 +32,26 @@
       <div class="stat"><div class="stat-label">Available disk space <span>◔</span></div><strong id="stat-free">—</strong><div class="storagebar"><div id="disk-bar"></div></div><small id="disk-caption">Mac backup volume (NAS space shown per Pi)</small></div>
     </div>
     <div id="storage-locations" class="storage-locations"></div>
-    <div class="section-heading"><div><h2>Raspberry Pis</h2><p>Back up one Pi at a time while your services keep running.</p></div><button id="backup-all" class="secondary">Back up all</button></div>
+    <div class="section-heading"><div><h2>Devices</h2><p>Back up one device at a time while your services keep running.</p></div><button id="backup-all" class="secondary">Back up all</button></div>
     <div id="devices" class="devices" aria-live="polite"></div>
     <div class="note"><div class="note-icon">i</div><div><strong>About live backups</strong><p>Disk images are made while your Pi is running. Verification checks the complete image, compression and SHA-256, not filesystem consistency or bootability. Keep application exports and test a restore on a spare SD card.</p></div></div>
   </section>
   <section id="history" hidden>
-    <div class="section-heading"><div><h2>Verified backup images</h2><p>Each listed image passed a full read-back check when created. Retention removes older verified images only after a new verified backup succeeds.</p></div></div>
-    <div class="panel"><div class="table-wrap"><table><thead><tr><th>Raspberry Pi</th><th>Created</th><th>Compressed</th><th>Original disk</th><th>Status</th><th>Location</th></tr></thead><tbody id="history-rows"></tbody></table></div><div id="history-empty" class="empty-inline">No verified images yet. Run your first backup from Overview.</div></div>
+    <div class="section-heading"><div><h2>Verified backups</h2><p>Each listed backup passed a full read-back check when created. Retention removes older verified images only after a new verified backup succeeds.</p></div></div>
+    <div class="panel"><div class="table-wrap"><table><thead><tr><th>Device</th><th>Created</th><th>Compressed</th><th>Uncompressed size</th><th>Status</th><th>Location</th></tr></thead><tbody id="history-rows"></tbody></table></div><div id="history-empty" class="empty-inline">No verified backups yet. Run your first backup from Overview.</div></div>
     <div class="section-heading activity-head"><div><h2>Recent activity</h2><p>Saved job results and errors.</p></div></div>
     <div id="activity" class="panel activity"></div>
   </section>
   <section id="restore" hidden>
+    <p class="form-help">LibreELEC settings archives are restored using LibreELEC’s own Restore Backup function. Find them in Backup history.</p>
     <div class="note"><div class="note-icon">!</div><div><strong>Restoring erases the destination card.</strong><p>Insert only the spare SD card you intend to erase, using your built-in or external SD reader. Disconnect unrelated removable drives. Internal fixed disks, APFS disks and disks holding your backups are excluded. A verified live image is not a guarantee that the Pi will boot.</p></div></div>
     <div class="panel setup-panel restore-panel backup-picker">
       <h2>Choose a verified backup</h2>
-      <div class="restore-filters"><label>Raspberry Pi<select id="restore-device"><option value="">All Raspberry Pis</option></select></label>
+      <div class="restore-filters"><label>Device<select id="restore-device"><option value="">All devices</option></select></label>
       <label>Location<select id="restore-location"><option value="">Mac and all NAS shares</option><option value="local">Mac storage</option><option value="nas">All NAS shares</option></select></label>
       <label>Search images<input id="restore-search" type="search" placeholder="Pi name, date or filename"></label></div>
       <p id="restore-count" role="status"></p><div id="restore-catalogue"></div>
-      <div class="table-wrap backup-list"><table class="backup-table"><thead><tr><th>Choose</th><th>Raspberry Pi / image file</th><th>Backup date</th><th>Compressed</th><th>Original disk</th><th>Status</th></tr></thead><tbody id="restore-backup-rows"></tbody></table></div>
+      <div class="table-wrap backup-list"><table class="backup-table"><thead><tr><th>Choose</th><th>Device / image file</th><th>Backup date</th><th>Compressed</th><th>Original disk</th><th>Status</th></tr></thead><tbody id="restore-backup-rows"></tbody></table></div>
       <p id="restore-backup-empty" hidden>No verified backups match these filters. Check the locations above.</p>
       <div class="selected-backup" aria-live="polite"><strong id="restore-source-name">No backup selected</strong><p id="restore-source-details">Select a verified backup to check the required card capacity.</p><p id="restore-source-file" class="backup-filename" hidden></p></div>
     </div>
@@ -87,6 +88,12 @@
     </div>
   </section>
   <section id="setup" hidden>
+    <div class="panel setup-panel">
+      <h2>Connect LibreELEC / Kodi</h2>
+      <ol><li>On Kodi, open LibreELEC settings → Services and enable SSH. Use your existing root password.</li><li>On your Mac, choose Devices → Connect LibreELEC. Enter its IP and port; verify its SSH fingerprint if prompted.</li><li>After the restricted key test passes, choose Add device, select LibreELEC / Kodi, enter the same IP, root and port, then save.</li><li>Test connection and start a backup.</li></ol>
+      <p>Pi Vault creates a native-compatible compressed TAR archive of Kodi data, configuration and cache. It does not back up the operating system, media folders, SSH keys, mounted shares or addon packages/temp caches. The archive is streamed directly to your selected Mac or NAS destination. Pause playback and library updates for best consistency. There are no power controls for LibreELEC.</p>
+      <p><strong>Restore:</strong> Find the .tar.gz file in Backup history or Show Backup in Finder. Copy it to a new installation of the same LibreELEC version and use LibreELEC settings → System → Restore Backup. If your version only accepts .tar, decompress a copy with gzip -d (do not extract the tar). Never write this archive to an SD card as an image.</p>
+    </div>
     <div class="panel setup-panel">
       <h2>Pi power controls</h2>
       <p>To enable the Reboot and Shut down buttons, run Devices → Connect a Raspberry Pi again for each Pi and answer yes to the power controls prompt. Existing entries and backups remain unchanged. Answer no to keep or return to backup-only permissions. All jobs must finish before sending a power command. A shutdown requires a manual restart of power.</p>
@@ -160,10 +167,10 @@
       <h2>4. Add the Pi and run a test backup</h2>
       <p><strong>Where:</strong> Here in Pi Vault's dashboard.</p>
       <ol>
-        <li>Click <strong>Add Raspberry Pi</strong> at the top of the page.</li>
+        <li>Click <strong>Add device</strong> at the top of the page.</li>
         <li>Give the Pi a friendly name, such as Homebridge, Pi-hole or Zigbee2MQTT.</li>
         <li>Enter the same hostname/IP, SSH username and port used in the Connect script. No password is required here.</li>
-        <li>Leave automatic backups switched off for now. Choose <strong>Save Raspberry Pi</strong>.</li>
+        <li>Leave automatic backups switched off for now. Choose <strong>Save device</strong>.</li>
         <li>On Overview, click <strong>Test connection</strong>. Check the detected disk and capacity match your Pi's expected storage.</li>
         <li>Click <strong>Back up now</strong>. Wait for both Imaging and Verifying to finish. A successful image appears in Backup history.</li>
         <li>Test a restore to a spare SD card before enabling automatic backups. Then repeat steps 1–4 for each other Pi.</li>
@@ -199,13 +206,14 @@
     <div class="panel setup-panel"><h2>Backup location</h2><p>Choose Mac storage, a local SMB NAS share, or both separately for each Pi in Edit. The default Mac storage location is below. NAS images are saved in the PiVault folder on the selected share.</p><div class="path" id="storage-path">Loading…</div><p>Use Finder → Go → Go to Folder to open a path. Do not delete image sidecar JSON files if you want their backups listed here.</p></div>
     <div class="panel setup-panel"><h2>Restore a Pi</h2><p>Use the new <strong>Restore</strong> tab for guided card detection, authorization, writing and full read-back verification. The manual Raspberry Pi Imager method below remains available.</p><ol><li>Find the desired <code>.img.gz</code> and its <code>.json</code> sidecar in Backup history.</li><li>Decompress a copy of the image with <code>gzip -dc</code> in Terminal; allow room for the original disk size.</li><li>Open Raspberry Pi Imager, choose <strong>Use custom</strong> and select the decompressed <code>.img</code>.</li><li>Write it to a blank SD card at least as large in actual bytes as the original disk. Double-check the destination: writing erases it.</li><li>Try the recovered card on a spare Pi or with the original Pi disconnected to avoid duplicate identities.</li></ol><p>See the included README for exact commands, scheduled backup setup and limitations.</p></div>
   </section>
-  <footer>Pi Vault v2.0 beta 16 <span>•</span> No cloud services <span>•</span> Local SSH backups</footer>
+  <footer>Pi Vault v2.0 beta 17 <span>•</span> No cloud services <span>•</span> Local SSH backups</footer>
 </main>
 <div id="device-modal-backdrop" class="device-modal-backdrop" hidden></div>
 <dialog id="device-dialog" role="dialog" aria-modal="true" aria-labelledby="dialog-heading">
   <form id="device-form">
-    <div class="dialog-title"><div><h2 id="dialog-heading">Add Raspberry Pi</h2><p>Enter the details used in the Connect script.</p></div><button type="button" id="close-dialog" class="icon-button" aria-label="Close">×</button></div>
+    <div class="dialog-title"><div><h2 id="dialog-heading">Add device</h2><p>Enter the details used in the Connect script.</p></div><button type="button" id="close-dialog" class="icon-button" aria-label="Close">×</button></div>
     <input type="hidden" name="id">
+    <label>Device type<select name="platform"><option value="raspberry-pi">Raspberry Pi OS / Debian</option><option value="libreelec">LibreELEC / Kodi</option></select><small id="platform-help">Use the matching Connect command from the Devices menu.</small></label>
     <label>Display name<input name="name" required maxlength="80" placeholder="e.g. Homebridge"></label>
     <label>IP address or hostname<input name="host" required placeholder="192.168.0.100 or raspberrypi.local"></label>
     <div class="form-row"><label>SSH username<input name="user" required placeholder="pi"></label><label>SSH port<input name="port" type="number" min="1" max="65535" required value="22"></label></div>
@@ -225,10 +233,10 @@
       <label id="schedule-monthday" hidden>Day of the month<input name="month_day" type="number" min="1" max="31" value="1" required><small>For shorter months, uses the last day.</small></label>
       <p id="schedule-help" class="form-help">Uses your Mac's local time. If a run is missed, one catch-up backup runs when available; interrupted or failed runs are retried after 15 minutes.</p>
     </div>
-    <label>Keep verified images<input name="keep" type="number" value="7" min="1" max="90" required><small>Oldest images are deleted only after a new verified backup succeeds. Failed attempts never count toward this limit.</small></label>
+    <label>Keep verified backups<input name="keep" type="number" value="7" min="1" max="90" required><small>Oldest images are deleted only after a new verified backup succeeds. Failed attempts never count toward this limit.</small></label>
     <p class="form-help">Older verified images are removed only after a new image completes successfully.</p>
     <div id="form-error" role="alert" hidden></div>
-    <div class="form-actions"><button type="button" class="secondary" id="cancel-dialog">Cancel</button><button class="primary" type="submit">Save Raspberry Pi</button></div>
+    <div class="form-actions"><button type="button" class="secondary" id="cancel-dialog">Cancel</button><button class="primary" type="submit">Save device</button></div>
   </form>
 </dialog>
 </body>

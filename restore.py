@@ -218,6 +218,9 @@ def valid_request(req):
         raise ValueError("Invalid original image path.")
     if not isinstance(req.get("image"),str) or not Path(req["image"]).is_absolute():
         raise ValueError("Invalid source image.")
+    if any(str(req.get(key, "")).endswith(".tar.gz") for key in ("image", "original_image")):
+        raise ValueError("LibreELEC settings archives cannot be written to a disk.")
+
 
 def worker(req,emit):
     if sys.platform!="darwin" or os.geteuid()!=0:
@@ -376,6 +379,9 @@ class Restore:
             device=self.m.get(body["device"])
             meta=next((b for b in self.m.backups(device) if b["file"]==body["file"] and b.get("location","local")==body.get("location","local")),None)
             if not meta: raise ValueError("Backup no longer available.")
+            if (device.get("platform") == "libreelec" or meta.get("platform") == "libreelec"
+                    or not meta["file"].endswith(".img.gz")):
+                raise ValueError("LibreELEC settings archives must be restored in LibreELEC, not written to a disk.")
             disk=next((d for d in self.disks() if d["id"]==body.get("disk") and d["registry"]==body.get("registry")),None)
             if not disk: raise ValueError("Card changed or is not eligible. Scan again.")
             if body.get("confirm")!="ERASE "+disk["id"]: raise ValueError("Type the exact erase confirmation.")

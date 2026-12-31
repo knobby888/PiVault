@@ -102,16 +102,26 @@ function updateDestinationForm(){
  f.elements.nas_url.required=nas;
  $("nas-retention").hidden=!both;f.elements.nas_keep.disabled=!both;f.elements.nas_keep.required=both;
 }
+function updatePlatformForm(changed){
+ const f=$("device-form"), le=f.elements.platform.value==="libreelec";
+ if(le)f.elements.user.value="root";
+ else if(changed&&f.elements.user.value==="root")f.elements.user.value="";
+ f.elements.user.readOnly=le;
+ $("platform-help").textContent=le?"Use Devices → Connect LibreELEC first. Backs up Kodi settings, not the disk.":"Use Devices → Connect a Raspberry Pi first.";
+}
 function openForm(d){
  const form=$("device-form");form.reset();
- for(const k of ["id","name","host","user","port","time","keep","frequency","weekday","month_day"]){if(d && d[k]!==undefined)form.elements[k].value=d[k];}
+ for(const k of ["id","name","host","user","port","time","keep","frequency","weekday","month_day","platform"]){if(d && d[k]!==undefined)form.elements[k].value=d[k];}
+ form.elements.platform.value=d?.platform||"raspberry-pi";
+ form.elements.platform.disabled=!!d;
+ updatePlatformForm(false);
  form.elements.include_in_backup_all.checked=d?.include_in_backup_all!==false;
  form.elements.destination.value=d?.destination||"local";
  form.elements.nas_url.value=d?.nas_url||"";
  form.elements.nas_keep.value=d?.nas_keep??d?.keep??7;
  updateDestinationForm();
  form.elements.enabled.checked=!!d?.enabled;updateScheduleForm();
- $("dialog-heading").textContent=d?"Edit Raspberry Pi":"Add Raspberry Pi";$("form-error").hidden=true;showDeviceDialog();
+ $("dialog-heading").textContent=d?"Edit device":"Add device";$("form-error").hidden=true;showDeviceDialog();
 }
 function scheduleLabel(d){
  if(!d.enabled)return "Manual only";
@@ -133,14 +143,15 @@ function renderDevice(d){
  const powerJob=["reboot","shutdown"].includes(j?.kind);
  const powerBlocked=restoreActive()||state.devices.some(pi=>active.has(pi.job?.stage));
  card.dataset.deviceId=d.id;
- card.dataset.controlsKey=JSON.stringify([busy,!!cancelling,finishing,restoreActive(),!!latest,powerJob,powerBlocked,busy?null:[d.name,d.host,d.user,d.port,d.keep,d.time,d.frequency,d.weekday,d.month_day,d.enabled,d.include_in_backup_all,d.destination,d.nas_url,d.nas_keep]]);
+ card.dataset.controlsKey=JSON.stringify([busy,!!cancelling,finishing,restoreActive(),!!latest,powerJob,powerBlocked,d.platform,busy?null:[d.name,d.host,d.user,d.port,d.keep,d.time,d.frequency,d.weekday,d.month_day,d.enabled,d.include_in_backup_all,d.destination,d.nas_url,d.nas_keep]]);
  const top=element("div","device-top");
  const pi=element("div","pi-icon","▣");pi.setAttribute("aria-hidden","true");
  const title=element("div","device-title");title.append(element("h3","",d.name),element("small","",d.user+"@"+d.host+":"+d.port));
  let status=cancelling?"Cancelling…":busy?j.stage:j?.stage==="Cancelled"?"Cancelled":j?.stage==="Failed"?"Failed":powerJob&&j.stage==="Complete"?(j.kind==="reboot"?"Rebooted":"Shutdown accepted"):d.last_result?.stage==="Failed"?"Last backup failed":d.last_result?.stage==="Cancelled"?"Last backup cancelled":latest?"Backed up":d.info?"Connected":"Not tested";
  let style=busy?"running":status.includes("ailed")?"failed":status==="Shutdown accepted"?"":latest||d.info?"good":"";
  top.append(pi,title,element("span","status "+style,status));card.append(top);
- const details=element("div","details");detail(details,"Last verified image",latest?date(backupDate(latest)):"Never");
+ const details=element("div","details");detail(details,"Last verified backup",latest?date(backupDate(latest)):"Never");
+ detail(details,"Device type",d.platform==="libreelec"?"LibreELEC / Kodi":"Raspberry Pi OS / Debian");
  detail(details,"Schedule",scheduleLabel(d));
  detail(details,"Back up all",d.include_in_backup_all===false?"Excluded":"Included");
  const dest=d.destination_status||{};
@@ -149,8 +160,9 @@ function renderDevice(d){
  if(d.destination!=="local")detail(details,"NAS free space",nas.online?size(nas.free):"Unavailable");
  if(d.pending_copies)detail(details,"NAS copies pending",String(d.pending_copies)+" · automatic retry");
  if(d.enabled)detail(details,"Next backup",nextBackupLabel(d));
- detail(details,"Detected disk",d.info?d.info.disk+" · "+size(d.info.bytes):"Not checked");
- detail(details,"Stored images",d.backups.filter(b=>b.location==="local").length+" Mac · "+d.backups.filter(b=>b.location!=="local").length+" NAS");
+ if(d.platform==="libreelec")detail(details,"Backup source",d.info?"Kodi / LibreELEC settings":"Not checked");
+ else detail(details,"Detected disk",d.info?d.info.disk+" · "+size(d.info.bytes):"Not checked");
+ detail(details,"Stored backups",d.backups.filter(b=>b.location==="local").length+" Mac · "+d.backups.filter(b=>b.location!=="local").length+" NAS");
  card.append(details);
  const job=element("div","job-info");
  if(cancelling){job.append(element("p","","Stopping safely and removing incomplete backup data. Existing verified images will remain."));}
@@ -159,12 +171,13 @@ function renderDevice(d){
  const bar=element("div","progressbar"),fill=element("div");fill.style.width=percent+"%";bar.append(fill);job.append(line,bar);
  const eta=j.speed>0?Math.max(0,Math.ceil((j.total-j.done)/j.speed/60)):null;
  job.append(element("p","",j.speed>0?size(j.speed)+"/s"+(eta!==null?" · ~"+eta+" min remaining":""):"Preparing…"));
- }else job.append(element("p","",j?.message||d.last_result?.message||"Run Test connection to confirm SSH access."));
+ }else if(busy&&d.platform==="libreelec"&&j.stage==="Imaging")job.append(element("p","","Backing up settings · "+size(j.done||0)+" received"+(j.speed>0?" · "+size(j.speed)+"/s":"")));
+ else job.append(element("p","",j?.message||d.last_result?.message||"Run Test connection to confirm SSH access."));
  card.append(job);
  const controls=element("div","actions");controls.append(button("Back up now","primary",()=>action(d,"backup"),busy||restoreActive()),button("Test connection","secondary",()=>action(d,"test"),busy||restoreActive()),button("Show Backup in Finder","secondary",()=>revealBackup(d),!latest));
- controls.append(button("Reboot","secondary",()=>powerAction(d,"reboot"),powerBlocked),button("Shut down","danger",()=>powerAction(d,"shutdown"),powerBlocked));
+ if(d.platform!=="libreelec")controls.append(button("Reboot","secondary",()=>powerAction(d,"reboot"),powerBlocked),button("Shut down","danger",()=>powerAction(d,"shutdown"),powerBlocked));
  if(busy&&!powerJob)controls.append(button(cancelling?"Cancelling…":finishing?"Finishing…":"Cancel","danger",()=>cancelBackup(d),cancelling||finishing));
- else if(!busy) {controls.append(element("div","spacer"),button("Edit","secondary",()=>openForm(d)),button("Remove","secondary",()=>{if(confirm("Remove "+d.name+" from Pi Vault? Its images will remain in their existing Mac or NAS locations."))action(d,"remove");}));}
+ else if(!busy) {controls.append(element("div","spacer"),button("Edit","secondary",()=>openForm(d)),button("Remove","secondary",()=>{if(confirm("Remove "+d.name+" from Pi Vault? Its backups will remain in their existing Mac or NAS locations."))action(d,"remove");}));}
  card.append(controls);return card;
 }
 function render(){
@@ -187,7 +200,7 @@ function render(){
  }
  const root=$("devices");
  if(!ds.length){
-   if(!root.querySelector(".empty")){const empty=element("div","empty");empty.append(element("div","empty-icon","▣"),element("h3","","Connect your first Raspberry Pi"),element("p","","Run the included Connect script on your Mac, then add your Pi to start a verified backup."),button("+ Add Raspberry Pi","primary",()=>openForm()),button("View setup instructions","secondary",()=>navigate("setup")));root.replaceChildren(empty);}
+   if(!root.querySelector(".empty")){const empty=element("div","empty");empty.append(element("div","empty-icon","▣"),element("h3","","Connect your first device"),element("p","","Run the included Connect script on your Mac, then add your Pi to start a verified backup."),button("+ Add device","primary",()=>openForm()),button("View setup instructions","secondary",()=>navigate("setup")));root.replaceChildren(empty);}
  }else{
    // Keep the actual action buttons attached across progress refreshes. Replacing
    // them every two seconds can swallow a click between mouse-down and mouse-up.
@@ -204,11 +217,11 @@ function render(){
    }
  }
  const tbody=$("history-rows");tbody.replaceChildren();
- for(const {d,b} of restoreChoices()){
+ for(const {d,b} of backupChoices()){
    const tr=element("tr");tr.append(backupIdentityCell(d,b));
    for(const value of [date(backupDate(b)),size(b.compressed_bytes),size(b.raw_bytes)])tr.append(element("td","",value));
    const verified=element("td");verified.append(element("span","status good","Verified"));tr.append(verified);
-   const td=element("td");td.append(button("Copy path","secondary",async()=>{try{await navigator.clipboard.writeText(b.path||d.folder+"/"+b.file);notice("Image path copied.",true);}catch{notice(b.path||d.folder+"/"+b.file);}}));tr.append(td);tbody.append(tr);
+   const td=element("td");td.append(button("Copy path","secondary",async()=>{try{await navigator.clipboard.writeText(b.path||d.folder+"/"+b.file);notice("Backup path copied.",true);}catch{notice(b.path||d.folder+"/"+b.file);}}));tr.append(td);tbody.append(tr);
  }
  $("history-empty").hidden=images>0;
  renderRestore();
@@ -218,7 +231,7 @@ function render(){
 }
 let refreshing=false;
 async function refresh(){if(refreshing)return;refreshing=true;try{const r=await fetch("/api/state",{cache:"no-store"});if(!r.ok)throw new Error("Dashboard offline");Object.assign(state,await r.json());$("connection").textContent="Local server online";document.querySelector(".dot").classList.remove("offline");render();}catch(e){$("connection").textContent="Server unavailable";document.querySelector(".dot").classList.add("offline");}finally{refreshing=false;}}
-function navigate(next){view=next;for(const id of ["overview","history","restore","setup"])$(id).hidden=id!==next;document.querySelectorAll(".nav").forEach(b=>b.classList.toggle("active",b.dataset.view===next));const content={overview:["Overview","Manage your Raspberry Pi backups, all from your Mac."],history:["Backup history","Browse your successfully verified disk images."],restore:["Restore a Raspberry Pi","Write a verified backup to a spare SD card."],setup:["Setup & recovery","Connect your devices and prepare for a safe restore."]};$("page-title").textContent=content[next][0];$("page-desc").textContent=content[next][1];if(next==="restore")renderRestore();}
+function navigate(next){view=next;for(const id of ["overview","history","restore","setup"])$(id).hidden=id!==next;document.querySelectorAll(".nav").forEach(b=>b.classList.toggle("active",b.dataset.view===next));const content={overview:["Overview","Manage Raspberry Pi and LibreELEC backups, all from your Mac."],history:["Backup history","Browse verified disk images and settings archives."],restore:["Restore a Raspberry Pi","Write a verified backup to a spare SD card."],setup:["Setup & recovery","Connect your devices and prepare for a safe restore."]};$("page-title").textContent=content[next][0];$("page-desc").textContent=content[next][1];if(next==="restore")renderRestore();}
 document.querySelectorAll(".nav").forEach(b=>b.addEventListener("click",()=>navigate(b.dataset.view)));
 $("automatic-compaction").addEventListener("change",async e=>{
  const input=e.currentTarget,enabled=input.checked;
@@ -237,6 +250,7 @@ $("automatic-compaction").addEventListener("change",async e=>{
    await refresh();
  }
 });
+$("device-form").elements.platform.addEventListener("change",()=>updatePlatformForm(true));
 $("device-form").elements.enabled.addEventListener("change",updateScheduleForm);
 $("device-form").elements.destination.addEventListener("change",updateDestinationForm);
 $("nas-connect").addEventListener("click",async()=>{
@@ -252,13 +266,13 @@ $("device-form").elements.frequency.addEventListener("change",updateScheduleForm
 $("add-top").addEventListener("click",()=>openForm());
 $("close-dialog").addEventListener("click",()=>closeDeviceDialog());
 $("cancel-dialog").addEventListener("click",()=>closeDeviceDialog());
-$("device-form").addEventListener("submit",async e=>{e.preventDefault();const f=e.currentTarget,raw=Object.fromEntries(new FormData(f));raw.enabled=f.elements.enabled.checked;raw.include_in_backup_all=f.elements.include_in_backup_all.checked;if(raw.frequency!=="monthly")raw.month_day="1";if(raw.frequency!=="weekly")raw.weekday="0";if(!raw.time)raw.time="02:00";const btn=f.querySelector("[type=submit]");btn.disabled=true;try{await api("/api/device",raw);closeDeviceDialog();navigate("overview");await refresh();}catch(err){$("form-error").textContent=err.message;$("form-error").hidden=false;}finally{btn.disabled=false;}});
+$("device-form").addEventListener("submit",async e=>{e.preventDefault();const f=e.currentTarget,raw=Object.fromEntries(new FormData(f));raw.platform=f.elements.platform.value;raw.enabled=f.elements.enabled.checked;raw.include_in_backup_all=f.elements.include_in_backup_all.checked;if(raw.frequency!=="monthly")raw.month_day="1";if(raw.frequency!=="weekly")raw.weekday="0";if(!raw.time)raw.time="02:00";const btn=f.querySelector("[type=submit]");btn.disabled=true;try{await api("/api/device",raw);closeDeviceDialog();navigate("overview");await refresh();}catch(err){$("form-error").textContent=err.message;$("form-error").hidden=false;}finally{btn.disabled=false;}});
 $("backup-all").addEventListener("click",async()=>{
  if(backupAllPending||restoreActive()||!state.devices.some(bulkEligible))return;
  backupAllPending=true;render();
  try{
    const result=await api("/api/backup-all",{});
-   notice(result.queued?result.queued+" Raspberry Pi"+(result.queued===1?"":"s")+" queued.":"No eligible Raspberry Pis.",true);
+   notice(result.queued?result.queued+" device"+(result.queued===1?"":"s")+" queued.":"No eligible devices.",true);
    await refresh();
  }catch(e){notice(e.message);}
  finally{backupAllPending=false;render();}
@@ -274,17 +288,19 @@ function backupIdentityCell(d,b){
  td.append(element("small","backup-current",name!==d.name?"Now: "+d.name+" · "+d.host:d.host));
  td.append(element("small","backup-filename",b.file));
  td.append(element("small","backup-current",b.location==="local"||!b.location?"Mac storage":b.location));
- if(b.compacted===true)td.append(element("small","backup-current","Compact image"));
+ if(b.platform==="libreelec")td.append(element("small","backup-current","LibreELEC settings · restore in Kodi"));
+ else if(b.compacted===true)td.append(element("small","backup-current","Compact image"));
  else if(b.compaction_note)td.append(element("small","backup-current","Full-size image retained"));
  return td;
 }
-function restoreChoices(){
+function backupChoices(){
  return state.devices.flatMap(d=>d.backups.map(b=>({id:d.id+"|"+(b.location||"local")+"|"+b.file,d,b})))
    .sort((a,b)=>String(b.b.started_at||backupDate(b.b)||"").localeCompare(String(a.b.started_at||backupDate(a.b)||""))||b.id.localeCompare(a.id));
 }
+function restoreChoices(){return backupChoices().filter(x=>x.d.platform!=="libreelec"&&x.b.platform!=="libreelec"&&x.b.file.endsWith(".img.gz"));}
 function renderBackupChoices(choices,locked){
  const filter=$("restore-device");
- fillChoices(filter,state.devices.map(d=>({value:d.id,label:d.name+" · "+d.host})),"All Raspberry Pis");
+ fillChoices(filter,state.devices.filter(d=>d.platform!=="libreelec").map(d=>({value:d.id,label:d.name+" · "+d.host})),"All Raspberry Pis");
  filter.disabled=locked;
  const loc=$("restore-location"),search=$("restore-search"),q=search.value.trim().toLowerCase();
  loc.disabled=search.disabled=locked;
@@ -293,7 +309,7 @@ function renderBackupChoices(choices,locked){
    (!q||[x.d.name,backupName(x.d,x.b),x.d.host,x.b.file,backupDate(x.b),date(backupDate(x.b)),x.b.location].join(" ").toLowerCase().includes(q)));
  $("restore-count").textContent=visible.length+" shown of "+choices.length+" verified copies · "+choices.filter(x=>x.b.location==="local").length+" Mac · "+choices.filter(x=>x.b.location!=="local").length+" NAS";
  const catalogue=$("restore-catalogue");
- const reports=state.devices.filter(d=>!filter.value||d.id===filter.value).flatMap(d=>(d.catalogue||[]).map(r=>({d,r})));
+ const reports=state.devices.filter(d=>d.platform!=="libreelec"&&(!filter.value||d.id===filter.value)).flatMap(d=>(d.catalogue||[]).map(r=>({d,r})));
  const byLocation=new Map();
  for(const {d,r} of reports){
    const item=byLocation.get(r.location)||{verified:0,unlisted:0,unavailable:[]};
@@ -349,12 +365,12 @@ function renderRestore(){
  $("restore-source-file").hidden=!image;
  $("restore-source-file").textContent=image?image.b.file+" · "+(image.b.location==="local"?"Mac storage":image.b.location):"";
  const fits=!!image&&!!disk&&image.b.raw_bytes<=disk.size&&image.b.raw_bytes%disk.block===0;
- const canFit=!!image&&!!disk&&image.b.raw_bytes>disk.size&&disk.block===512&&image.b.raw_bytes%512===0&&disk.size%512===0;
+ const canFit=!!image&&image.d.platform!=="libreelec"&&image.b.platform!=="libreelec"&&!!disk&&image.b.raw_bytes>disk.size&&disk.block===512&&image.b.raw_bytes%512===0&&disk.size%512===0;
  $("restore-fit-area").hidden=!canFit;
  if(!canFit)$("restore-fit").checked=false;
  $("restore-fit").disabled=busy||restorePreparing;
  const willFit=canFit&&$("restore-fit").checked;
- $("restore-disk-details").textContent=disk?disk.size.toLocaleString()+" bytes · "+(image?(fits?"Capacity compatible":canFit?"Short by "+(image.b.raw_bytes-disk.size).toLocaleString()+" bytes ("+size(image.b.raw_bytes-disk.size)+"). Fit-to-card can attempt a safe resize.":"Incompatible block size"):"Select a backup to check capacity"):"Only verified writable removable disks are eligible.";
+ $("restore-disk-details").textContent=disk?disk.size.toLocaleString()+" bytes · "+(image?(fits?"Capacity compatible":canFit?"Short by "+(image.b.raw_bytes-disk.size).toLocaleString()+" bytes ("+size(image.b.raw_bytes-disk.size)+"). Fit-to-card can attempt a safe resize.":(image.b.raw_bytes>disk.size?"Destination too small":"Incompatible block size")):"Select a backup to check capacity"):"Only verified writable removable disks are eligible.";
  $("restore-confirm-hint").textContent=disk?"Type ERASE "+disk.id+" (all existing card contents will be lost).":"Select a destination first.";
  $("restore-prepare").disabled=busy||other||restorePreparing||!(fits||willFit)||confirmEl.value!=="ERASE "+disk?.id;
  diskEl.disabled=confirmEl.disabled=$("restore-auth-mode").disabled=busy||restorePreparing;

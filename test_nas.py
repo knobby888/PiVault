@@ -11,7 +11,7 @@ from unittest import mock
 import app
 import nas_storage as nas
 import restore
-from test_app import DATA, fake_cmd
+from test_app import DATA, fake_cmd, settings_tar, settings_cmd
 
 URL = "smb://nas.example/Backups"
 OTHER = "smb://other.example/Backups"
@@ -86,6 +86,24 @@ class NasTests(unittest.TestCase):
         self.m.scheduler_tick()
         self.m.run_job(self.m.q.get_nowait())
         return self.m.jobs[self.d["id"]]["stage"]
+
+    def test_libreelec_both_and_nas_only_retention(self):
+        self.d = self.m.upsert({"name":"Kodi","host":"kodi.example","user":"root","platform":"libreelec",
+                                "destination":"both","nas_url":URL,"keep":1,"nas_keep":1})
+        data = settings_tar(self.base/"settings")
+        source = self.base/"settings.tar"
+        source.write_bytes(data)
+        with mock.patch.object(app,"ssh_cmd",side_effect=settings_cmd(source)):
+            self.assertEqual(self.job(),"Complete")
+            self.assertEqual(self.replicate(),"Complete")
+            self.assertEqual({row["location"] for row in self.m.backups(self.d)},{URL,"local"})
+            self.configure()
+            self.assertEqual(self.job(),"Complete")
+        rows=self.m.backups(self.d)
+        self.assertEqual(len(rows),2)
+        for row in rows:
+            self.assertTrue(row["file"].endswith(".tar.gz"))
+            self.assertEqual(gzip.decompress(Path(row["path"]).read_bytes()),data)
 
     def test_dual_mode_one_image_and_independent_retention(self):
         self.both()

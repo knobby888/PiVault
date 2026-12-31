@@ -1,6 +1,8 @@
 import datetime as dt
 import gzip
 import hashlib
+import io
+import tarfile
 import http.client
 import http.server
 import json
@@ -24,6 +26,33 @@ def fake_cmd(device, kind):
         code = "import sys;sys.stdout.buffer.write(b'Raspberry Pi test data'*10000)"
     return [sys.executable,"-c",code]
 
+def settings_tar(storage):
+    """Run the exact shipped remote archive function on a harmless fixture."""
+    source = pathlib.Path(__file__).with_name("libreelec-setup.sh").read_text()
+    helper = source.split("<<'HELPER'\n",1)[1].split("\nHELPER\n",1)[0]
+    ns = {"__name__":"helper"}
+    exec(compile(helper,"libreelec-helper","exec"),ns)
+    for name in (".kodi", ".config", ".cache", ".ssh"):
+        (storage/name).mkdir(parents=True,exist_ok=True)
+        (storage/name/"setting").write_text(name)
+    (storage/".kodi/addons/packages").mkdir(parents=True,exist_ok=True)
+    (storage/".kodi/addons/packages/installer.zip").write_text("excluded")
+    (storage/".config/pi-vault").mkdir(exist_ok=True)
+    (storage/".config/pi-vault/helper").write_text("excluded")
+    (storage/".cache/mounted").mkdir(exist_ok=True)
+    (storage/".cache/mounted/movie").write_text("excluded")
+    result = io.BytesIO()
+    ns["archive_settings"](storage,result,{str(storage/".cache/mounted")})
+    return result.getvalue()
+
+def settings_cmd(datafile):
+    def command(device, kind):
+        if kind == "info":
+            return [sys.executable,"-c","print('Kodi\\t/storage\\t0')"]
+        return [sys.executable,"-c","import sys;sys.stdout.buffer.write(open(sys.argv[1],'rb').read())",str(datafile)]
+    return command
+
+
 class Tests(unittest.TestCase):
     def setUp(self):
         self.tmp=tempfile.TemporaryDirectory()
@@ -44,6 +73,57 @@ class Tests(unittest.TestCase):
         return self.m.jobs[identity]["stage"]
     def power_request(self,kind):
         return {"id":self.i,"action":kind,"confirm":kind.upper()+" "+self.i}
+
+    def test_libreelec_archive_stream_verification_retention_and_restore_protection(self):
+        kodi = self.m.upsert({"name":"Kodi","host":"kodi.local","user":"root","platform":"libreelec","keep":1})
+        self.i = kodi["id"]
+        root = pathlib.Path(self.tmp.name)
+        data = settings_tar(root/"storage")
+        with tarfile.open(fileobj=io.BytesIO(data),mode="r:") as archive:
+            names = archive.getnames()
+            for name in (".kodi",".config",".cache"):
+                self.assertIn("storage/"+name+"/setting",names)
+            self.assertFalse(any("installer.zip" in n or ".ssh" in n or "pi-vault" in n or "mounted" in n for n in names))
+        source = root/"test.tar"
+        source.write_bytes(data)
+        self.m.set_backup_preferences({"automatic_compaction":True})
+        with mock.patch.object(app,"ssh_cmd",side_effect=settings_cmd(source)), mock.patch.object(self.m,"compact_backup") as compact:
+            self.assertEqual(self.runjob("test"),"Complete")
+            self.assertEqual(self.runjob(),"Complete")
+            first = self.m.backups(kodi)[0]
+            self.assertEqual(self.runjob(),"Complete")
+            compact.assert_not_called()
+        rows = self.m.backups(kodi)
+        self.assertEqual(len(rows),1)
+        self.assertFalse(pathlib.Path(first["path"]).exists())
+        row = rows[0]
+        self.assertTrue(row["file"].endswith(".tar.gz"))
+        self.assertEqual(row["sha256_uncompressed"],hashlib.sha256(data).hexdigest())
+        self.assertEqual(gzip.decompress(pathlib.Path(row["path"]).read_bytes()),data)
+        with mock.patch.object(self.m.restore,"disks") as scan:
+            with self.assertRaisesRegex(ValueError,"must be restored in LibreELEC"):
+                self.m.restore.prepare({"device":self.i,"file":row["file"]})
+            scan.assert_not_called()
+        with self.assertRaises(ValueError):
+            self.m.power_action(self.power_request("shutdown"))
+        # A corrupt/non-TAR response can never replace the verified backup.
+        source.write_bytes(b"not a tar")
+        with mock.patch.object(app,"ssh_cmd",side_effect=settings_cmd(source)):
+            self.assertEqual(self.runjob(),"Failed")
+        self.assertEqual(self.m.backups(kodi),rows)
+
+    def test_libreelec_requires_separate_key_and_account(self):
+        self.p.stop()
+        try:
+            kodi={"name":"Kodi","host":"kodi.local","user":"root","port":22,"platform":"libreelec"}
+            self.assertIn("pi-vault-libreelec_ed25519"," ".join(app.ssh_cmd(kodi,"info")))
+            self.assertEqual(app.ssh_cmd(kodi,"image")[-1],"libreelec-backup")
+            self.assertEqual(app.ssh_cmd(self.d,"image")[-1],"image")
+            with self.assertRaises(ValueError): app.ssh_cmd(kodi,"shutdown")
+            with self.assertRaises(ValueError): self.m.upsert({**kodi,"user":"pi"})
+            with self.assertRaises(ValueError): self.m.upsert({**self.d,"user":"root","platform":"libreelec"})
+        finally:
+            self.p.start()
 
     def test_power_confirmation_and_global_job_lockout(self):
         for raw in ({**self.power_request("reboot"),"confirm":"no"},self.power_request("shell"),{**self.power_request("shutdown"),"extra":1}):

@@ -1,4 +1,4 @@
-# Pi Vault 2.0 beta 16 — macOS application
+# Pi Vault 2.0 beta 17 — macOS application
 
 **Keep v1.2.1 as your tested recovery option.** The image format and raw-card writer are unchanged; SSH cancellation is improved. The native interface and bundled Python require real Mac
 testing, especially SD-card permissions. Do not erase an original Pi card.
@@ -139,3 +139,35 @@ restarts. The original failure and backup history are unchanged, and any new
 failure raises a fresh warning. Active jobs, overdue backups and service
 unavailability cannot be dismissed this way. No Raspberry Pi setup changes
 are required for this update.
+
+
+## Beta 17 — LibreELEC settings backups (no Jarvis integration)
+
+Enable SSH in LibreELEC settings → Services. In the Mac app choose
+**Devices → Connect LibreELEC…** and enter its address and SSH port. Use the
+existing root SSH credentials and verify the host fingerprint. The installer
+writes a backup-only forced-command key and Python helper under /storage.
+Normal SSH access and the read-only system partitions remain unchanged.
+Add a device with type LibreELEC / Kodi, user root, then Test connection.
+
+The helper creates a standard GNU tar containing /storage/.kodi,
+/storage/.config and /storage/.cache. Pi Vault compresses the stream on the
+Mac and verifies both SHA-256 and archive structure before listing it.
+Archive creation is unattended and uses the same format as LibreELEC's
+native backup; it does not operate Kodi's interactive backup dialog.
+Addon package and temporary directories, Pi Vault helper, mounted folders,
+SSH keys and local media outside those settings directories are excluded.
+Private configuration may contain passwords or VPN keys: protect backups
+and NAS access. No packages, reboot, stop-Kodi or disk imaging required.
+Live backups are not atomic; pause Kodi playback and downloads for the
+best consistency.
+
+For recovery, install the same LibreELEC version, copy the verified .tar.gz
+from Backup history or Show Backup in Finder, then use LibreELEC settings →
+System → Restore Backup. If the file picker only allows .tar, decompress
+a copy using gzip -d first (leave the TAR intact). Reconnect Pi Vault after
+restoring so the helper and key are present. Test on a spare installation.
+Before rolling back to Beta 16, disable the LibreELEC entry’s schedule (or remove that entry without deleting its files).
+There is no automatic remotely triggered restore. LibreELEC archives are
+never offered in the SD-card writer. Existing Raspberry Pi entries and
+schedules stay unchanged.

@@ -176,15 +176,15 @@ def login(enabled):
         MENU_LOGIN.unlink(missing_ok=True)
 
 
-def connect():
+def connect(libreelec=False):
     # Create a local executable wrapper just as the tested restore path does.
     # The embedded setup script is not modified and never receives passwords here.
-    path = STATE / "connect-pi.command"
+    path = STATE / ("connect-libreelec.command" if libreelec else "connect-pi.command")
     import tempfile
     fd, temp = tempfile.mkstemp(prefix="connect-", dir=STATE)
     try:
         with os.fdopen(fd, "w") as f:
-            f.write("#!/bin/bash\nexec /bin/bash " + shlex.quote(str(BASE / "Connect a Raspberry Pi.command")) + "\n")
+            f.write("#!/bin/bash\nexec /bin/bash " + shlex.quote(str(BASE / ("Connect LibreELEC.command" if libreelec else "Connect a Raspberry Pi.command"))) + "\n")
         os.chmod(temp, 0o700)
         os.replace(temp, path)
         subprocess.run(["/usr/bin/open", "-a", "Terminal", str(path)], check=True)
@@ -194,7 +194,7 @@ def connect():
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("action", choices=["start", "stop", "login-on", "login-off", "login-status", "connect", "check-updates"])
+    parser.add_argument("action", choices=["start", "stop", "login-on", "login-off", "login-status", "connect", "connect-libreelec", "check-updates"])
     args = parser.parse_args()
     if sys.platform != "darwin" or os.geteuid() == 0:
         raise SystemExit("Requires a normal macOS user.")
@@ -202,7 +202,7 @@ def main():
     STATE.mkdir(parents=True, exist_ok=True)
     actions = {"start": start, "stop": stop, "login-on": lambda: login(True),
                "login-off": lambda: login(False), "login-status": lambda: print("on" if LOGIN.exists() else "off"),
-               "connect": connect, "check-updates": lambda: print(json.dumps(native_updates.check()))}
+               "connect": connect, "connect-libreelec": lambda: connect(True), "check-updates": lambda: print(json.dumps(native_updates.check()))}
     try:
         actions[args.action]()
     except Exception as exc:

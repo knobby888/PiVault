@@ -21,6 +21,7 @@ import subprocess
 import sys
 import threading
 import tempfile
+import tarfile
 import time
 import uuid
 import unicodedata
@@ -42,7 +43,7 @@ ID_RE = re.compile(r"^[0-9a-f]{32}$")
 STAMP_RE = re.compile(
     r"(?:(?P<legacy>[0-9]{8}T[0-9]{12})|"
     r"[A-Za-z0-9][A-Za-z0-9-]{0,59}_(?P<named>[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{2}-[0-9]{2}-[0-9]{2}-[0-9]{6}))"
-    r"Z-(?P<token>[0-9a-f]{8})\.img\.gz\Z"
+    r"Z-(?P<token>[0-9a-f]{8})\.(?P<format>img|tar)\.gz\Z"
 )
 HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.-]{0,252}$")
 USER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]{0,62}$")
@@ -51,12 +52,12 @@ ACTIVE = {"Queued", "Connecting", "Imaging", "Verifying", "Checking", "Finishing
 SCHEDULE_FREQUENCIES = {"daily", "weekly", "monthly"}
 RETRY_SECONDS = 15 * 60
 
-def backup_filename(device_name, timestamp=None):
+def backup_filename(device_name, timestamp=None, *, archive=False):
     """Use a readable, filesystem-safe name; keep UTC and a unique suffix."""
     ascii_name = unicodedata.normalize("NFKD", device_name).encode("ascii", "ignore").decode("ascii")
     slug = re.sub(r"[^A-Za-z0-9]+", "-", ascii_name).strip("-")[:60].rstrip("-") or "Raspberry-Pi"
     stamp = (timestamp or dt.datetime.now(dt.timezone.utc)).astimezone(dt.timezone.utc)
-    return slug + "_" + stamp.strftime("%Y-%m-%d_%H-%M-%S-%fZ") + "-" + uuid.uuid4().hex[:8] + ".img.gz"
+    return slug + "_" + stamp.strftime("%Y-%m-%d_%H-%M-%S-%fZ") + "-" + uuid.uuid4().hex[:8] + (".tar.gz" if archive else ".img.gz")
 
 
 def backup_file_time(filename):
@@ -156,7 +157,13 @@ def atomic_json(path, data):
 def ssh_cmd(device, action):
     if action not in {"info", "image", "power-status", "reboot", "shutdown"}:
         raise ValueError("Invalid SSH operation")
-    return ["/usr/bin/ssh", "-T", "-F", "/dev/null", "-i", str(KEY),
+    key = KEY
+    if device.get("platform") == "libreelec":
+        if action not in {"info", "image"}:
+            raise ValueError("LibreELEC supports backup and connection tests only.")
+        key = KEY.with_name("pi-vault-libreelec_ed25519")
+        action = "libreelec-info" if action == "info" else "libreelec-backup"
+    return ["/usr/bin/ssh", "-T", "-F", "/dev/null", "-i", str(key),
             "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes",
             "-o", "StrictHostKeyChecking=yes", "-o", "ConnectTimeout=12",
             "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3",
@@ -202,7 +209,12 @@ def remote_info(device, stop=None):
         try:
             hostname, disk, size = stdout.decode().strip().split("\t")
             size = int(size)
-            if not disk.startswith("/dev/") or size <= 0 or not hostname:
+            if not hostname:
+                raise ValueError()
+            if device.get("platform") == "libreelec":
+                if disk != "/storage" or size != 0:
+                    raise ValueError()
+            elif not disk.startswith("/dev/") or size <= 0:
                 raise ValueError()
         except (ValueError, UnicodeError):
             raise RuntimeError("Unexpected Pi response. Run the Connect script again.")
@@ -238,6 +250,7 @@ def free_space(folder):
 
 def read_image(device, target, total, update, stop, reserve_dir):
     """SSH stdout is raw bytes; do not allocate a tty. Verify exit status and byte count."""
+    archive = device.get("platform") == "libreelec"
     start = time.monotonic()
     count = 0
     digest = hashlib.sha256()
@@ -270,7 +283,7 @@ def read_image(device, target, total, update, stop, reserve_dir):
                                 del stderr[:-8192]
                         else:
                             count += len(chunk)
-                            if count > total:
+                            if not archive and count > total:
                                 raise RuntimeError("Pi sent more data than the detected disk size")
                             digest.update(chunk)
                             gz.write(chunk)
@@ -302,10 +315,12 @@ def read_image(device, target, total, update, stop, reserve_dir):
             raise Cancelled("Backup cancelled")
         if code != 0:
             raise RuntimeError(error_text(stderr) or f"SSH imaging exited with status {code}")
-        if count != total:
+        if not archive and count != total:
             raise RuntimeError(f"Incomplete image: received {count:,} of {total:,} bytes")
+        if archive and count == 0:
+            raise RuntimeError("LibreELEC returned an empty archive")
         update("Imaging", count, total, count / max(time.monotonic() - start, .01))
-        return digest.hexdigest()
+        return (digest.hexdigest(), count) if archive else digest.hexdigest()
     finally:
         stop_process(proc)
         proc.stdout.close()
@@ -334,6 +349,38 @@ def verify_image(path, total, expected, update, stop):
     if count != total or digest.hexdigest() != expected:
         raise RuntimeError("Image verification failed: size or SHA-256 mismatch")
     update("Verifying", total, total, total / max(time.monotonic()-start, .01))
+
+def verify_settings_archive(path, stop):
+    """Inspect, never extract, the native-compatible settings tar."""
+    roots = {"storage/.kodi", "storage/.config", "storage/.cache"}
+    seen = set()
+    links = set()
+    with path.open("rb") as source, tarfile.open(fileobj=source, mode="r|gz") as archive:
+        for member in archive:
+            if stop.is_set():
+                raise Cancelled("Verification cancelled")
+            name = member.name.rstrip("/")
+            parts = name.split("/")
+            root = "/".join(parts[:2])
+            if root not in roots or any(p in {"", ".", ".."} for p in parts):
+                raise RuntimeError("Unexpected LibreELEC archive path")
+            if name in seen or any("/".join(parts[:i]) in links for i in range(1,len(parts))):
+                raise RuntimeError("Unsafe duplicate or linked archive path")
+            if name == root and not member.isdir():
+                raise RuntimeError("Invalid LibreELEC settings directory")
+            if not (member.isdir() or member.isfile() or member.issym() or member.islnk()):
+                raise RuntimeError("Unsupported settings archive member")
+            if member.issym():
+                links.add(name)
+            if member.islnk():
+                # Tar hardlinks may reference an earlier regular entry only.
+                if member.linkname not in seen or member.linkname in links:
+                    raise RuntimeError("Unsafe archive hardlink")
+                links.add(name)
+            seen.add(name)
+    if not roots.issubset(seen):
+        raise RuntimeError("LibreELEC archive is missing settings directories")
+
 
 def validate_device(raw, old=None):
     name = str(raw.get("name", "")).strip()
@@ -366,7 +413,15 @@ def validate_device(raw, old=None):
     include_in_backup_all = raw.get("include_in_backup_all", (old or {}).get("include_in_backup_all", True))
     if type(include_in_backup_all) is not bool:
         raise ValueError("Include in Back up all must be on or off.")
+    platform = raw.get("platform", (old or {}).get("platform", "raspberry-pi"))
+    if platform not in ("raspberry-pi", "libreelec"):
+        raise ValueError("Choose Raspberry Pi OS or LibreELEC.")
+    if platform == "libreelec" and user != "root":
+        raise ValueError("LibreELEC uses the root SSH account.")
+    if old and platform != old.get("platform", "raspberry-pi"):
+        raise ValueError("Device type cannot change. Add a new device to keep backup histories separate.")
     d = dict(old or {})
+    d["platform"] = platform
     d["include_in_backup_all"] = include_in_backup_all
     destination = raw.get("destination", (old or {}).get("destination", "local"))
     if destination not in ("local", "nas", "both"):
@@ -582,13 +637,15 @@ class Manager:
             except FileNotFoundError:
                 return found
             # Explicit listing surfaces permission failures; Path.glob can suppress them.
-            sidecars = [p for p in entries if p.name.endswith(".img.gz.json")]
+            suffix = ".tar.gz" if device.get("platform") == "libreelec" else ".img.gz"
+            sidecars = [p for p in entries if p.name.endswith(suffix+".json")]
             if report is not None:
-                report["image_files"] = sum(p.name.endswith(".img.gz") for p in entries)
+                report["image_files"] = sum(p.name.endswith(suffix) for p in entries)
         else:
-            sidecars = folder.glob("*.img.gz.json")
+            suffix = ".tar.gz" if device.get("platform") == "libreelec" else ".img.gz"
+            sidecars = folder.glob("*"+suffix+".json")
             if report is not None:
-                report["image_files"] = len(folder.glob("*.img.gz"))
+                report["image_files"] = len(folder.glob("*"+suffix))
         for p in sidecars:
             try:
                 if p.is_symlink():
@@ -597,6 +654,8 @@ class Manager:
                 name = p.name[:-5]
                 image = folder / name
                 if (STAMP_RE.fullmatch(name) and meta["device_id"] == device["id"]
+                    and (suffix != ".tar.gz" or meta.get("platform") == "libreelec")
+                    and (suffix != ".img.gz" or meta.get("platform") != "libreelec")
                     and meta["file"] == name and meta["verified"] is True
                     and type(meta["raw_bytes"]) is int and meta["raw_bytes"] > 0
                     and type(meta["compressed_bytes"]) is int and meta["compressed_bytes"] > 0
@@ -735,6 +794,8 @@ class Manager:
             raise ValueError("Invalid power request")
         with self.lock:
             d=self.get(raw["id"])
+            if d.get("platform") == "libreelec":
+                raise ValueError("Power controls are not enabled for LibreELEC.")
             if raw["confirm"]!=raw["action"].upper()+" "+d["id"]:
                 raise ValueError("Confirm the selected Pi and action")
             if self.restore.busy() or any(self.is_active(item["id"]) for item in self.devices):
@@ -777,7 +838,8 @@ class Manager:
     def cleanup_folder(self, device, folder):
         """Remove only app-owned incomplete images, with destination pinned."""
         try:
-            for partial in folder.glob("*.img.gz.partial"):
+            suffix = ".tar.gz" if device.get("platform") == "libreelec" else ".img.gz"
+            for partial in folder.glob("*"+suffix+".partial"):
                 try:
                     name = partial.name[:-len(".partial")]
                     backup_file_time(name)
@@ -937,6 +999,7 @@ class Manager:
             job = self.jobs[identity]
             kind, stop = job["kind"], job["stop"]
             automatic_compaction = self.preferences["automatic_compaction"]
+            archive = device.get("platform") == "libreelec"
         tmp = None
         caf = None
         storage = contextlib.ExitStack()
@@ -965,7 +1028,7 @@ class Manager:
                     if stop.is_set():
                         raise Cancelled("Connection cancelled")
                     self.log(device,"Complete",f"Connection test passed · {info['disk']}")
-                    self.update(identity, "Complete",message=f"Connected · {info['disk']} · {info['bytes']:,} bytes")
+                    self.update(identity, "Complete",message="Connected · LibreELEC settings ready" if archive else f"Connected · {info['disk']} · {info['bytes']:,} bytes")
                 return
             try:
                 folder = storage.enter_context(self.open_backup_folder(device, location, create=True))
@@ -982,7 +1045,7 @@ class Manager:
             # Clean up a previously interrupted NAS job after a successful reconnect.
             if location != "local":
                 self.cleanup_folder(device, folder)
-            path = folder / backup_filename(device["name"])
+            path = folder / backup_filename(device["name"], archive=True) if archive else folder / backup_filename(device["name"])
             # Refuse even a very unlikely collision, including an orphaned sidecar.
             if any(candidate.exists() or candidate.is_symlink() for candidate in
                    (path, path.with_name(path.name+".json"), path.with_name(path.name+".partial"))):
@@ -991,21 +1054,24 @@ class Manager:
             if sys.platform == "darwin":
                 caf = subprocess.Popen(["/usr/bin/caffeinate","-i","-m","-w",str(os.getpid())],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
             update("Imaging",0,info["bytes"])
-            digest = read_image(device,tmp,info["bytes"],update,stop,folder)
-            update("Verifying",0,info["bytes"])
-            verify_image(tmp, info["bytes"],digest,update,stop)
-            raw_bytes,compact_meta=info["bytes"],{}
-            if automatic_compaction:
+            result = read_image(device,tmp,info["bytes"],update,stop,folder)
+            digest, received = result if archive else (result, info["bytes"])
+            update("Verifying",0,received)
+            verify_image(tmp, received,digest,update,stop)
+            if archive:
+                verify_settings_archive(tmp,stop)
+            raw_bytes,compact_meta=received,{}
+            if automatic_compaction and device.get("platform") != "libreelec":
                 raw_bytes,digest,compact_meta=self.compact_backup(device,tmp,folder,raw_bytes,digest,stop,update)
             # Atomically cross the cancellation boundary. Once Finishing begins,
             # the verified image must be committed and retention may run.
             with self.lock:
                 if stop.is_set():
                     raise Cancelled("Backup cancelled")
-                self.update(identity,"Finishing",info["bytes"],info["bytes"],message="Saving verified image and applying retention")
+                self.update(identity,"Finishing",received,received,message="Saving verified image and applying retention")
             meta = {"file":path.name, "device_id":identity, "device_name":device["name"], "created":now(),
-                    "disk":info["disk"], "raw_bytes":raw_bytes, "compressed_bytes":tmp.stat().st_size,
-                    "sha256_uncompressed":digest, "verified":True, "method":"non-atomic live disk image"}
+                    "disk":info["disk"], "platform":device.get("platform", "raspberry-pi"), "raw_bytes":raw_bytes, "compressed_bytes":tmp.stat().st_size,
+                    "sha256_uncompressed":digest, "verified":True, "method":"live LibreELEC settings archive" if archive else "non-atomic live disk image"}
             meta.update(compact_meta)
             if compact_meta.get("compacted"):
                 meta["method"]="verified compacted live disk image"
@@ -1017,7 +1083,7 @@ class Manager:
             tmp = None
             atomic_json(path.with_name(path.name+".json"),meta)
             warnings = self.prune(device, folder, location)
-            msg = "Image saved and SHA-256 verified."
+            msg = "LibreELEC settings archive saved and SHA-256 verified." if archive else "Image saved and SHA-256 verified."
             if compact_meta.get("compacted"):
                 msg = f"Compact image saved and SHA-256 verified; requires {raw_bytes:,} bytes."
             elif compact_meta.get("compaction_note"):
@@ -1031,7 +1097,7 @@ class Manager:
                 saved["last_result"] = {"stage":"Complete","at":now(),"message":msg}
                 self.finish_schedule(saved, "Complete", local_now())
                 self.save()
-                self.update(identity,"Complete",info["bytes"],info["bytes"],message=msg)
+                self.update(identity,"Complete",received,received,message=msg)
                 self.log(device,"Complete",msg)
         except Exception as e:
             cancelled = isinstance(e, Cancelled) or (stop.is_set() and job["stage"] != "Finishing")
